@@ -1,153 +1,222 @@
-# DESIGN.md — ride-app dispatch monolith
+# DESIGN.md — ride-app (Tomato Live)
 
 Audience: the 20-minute walkthrough. Every design choice below maps to code or
-migrations in the repo. Where the brief is silent, the assumption is listed
-explicitly in §6.
+migrations in the repo. This is derived from `docs/BRIEF.md`, which is the
+authoritative source. Where the brief is silent, the assumption is listed
+explicitly in §7.
+
+Submission rules: the public repo contains README.md and ARCHITECTURE.md, and
+the deployed live link works without the author and stays up until 31 Jan 2027.
+
+---
 
 ## 1. Database schema (Flyway migration `db/migration/V1__init.sql`)
 
 PostgreSQL is the source of truth. Redis holds rider locations (GEO) and the
 dispatch queue (Streams) only — neither is a source of truth.
 
-```sql
-app_users (id UUID PK, email UNIQUE, role CUSTOMER|RIDER, password_hash, created_at)
+```text
+app_users (
+  id UUID PK DEFAULT gen_random_uuid(),   -- pgcrypto
+  email TEXT UNIQUE NOT NULL,
+  role TEXT CHECK IN (CUSTOMER, RESTAURANT, RIDER, ADMIN) NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at TIMESTAMPTZ
+)
 
 riders (
   id UUID PK -> app_users(id),
-  capacity INT DEFAULT 3 CHECK (capacity > 0),
-  active_orders INT DEFAULT 0 CHECK (active_orders >= 0),
-  reserved_orders INT DEFAULT 0 CHECK (reserved_orders >= 0),
+  capacity INT DEFAULT 2 CHECK (capacity > 0),   -- eval hook rider_capacity default
+  active_orders INT DEFAULT 0 CHECK (>= 0),
+  reserved_orders INT DEFAULT 0 CHECK (>= 0),
   CONSTRAINT riders_capacity_not_exceeded CHECK (reserved_orders + active_orders <= capacity),
-  status OFFLINE|ONLINE|BUSY,
-  version BIGINT DEFAULT 0, updated_at
+  status OFFLINE|ONLINE|BUSY DEFAULT OFFLINE,
+  last_seen_at TIMESTAMPTZ,                       -- 60s offline detection
+  version BIGINT DEFAULT 0,
+  updated_at TIMESTAMPTZ
 )
 
 orders (
-  id UUID PK DEFAULT gen_random_uuid(),          -- pgcrypto extension
-  customer_id UUID -> app_users(id),
-  rider_id UUID -> app_users(id)  (NULL while unassigned),
-  status CREATED|OFFERED|ACCEPTED|PICKED_UP|DROPPED|COMPLETED|CANCELLED,
-  offered_at TIMESTAMPTZ,
-  version BIGINT DEFAULT 0, created_at, updated_at
+  id UUID PK DEFAULT gen_random_uuid(),
+  customer_id UUID -> app_users(id) NOT NULL,
+  restaurant_id UUID -> app_users(id),
+  rider_id UUID -> app_users(id)  (NULL while unassigned: one order, one rider),
+  status PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED,
+  total INTEGER NOT NULL DEFAULT 0,               -- cents; order JSON includes id, status, total
+  idempotency_key TEXT UNIQUE,                     -- Idempotency-Key header
+  version BIGINT DEFAULT 0,
+  created_at, updated_at TIMESTAMPTZ
 )
+
+offers (
+  offer_id UUID PK DEFAULT gen_random_uuid(),     -- offer_id per brief
+  order_id UUID -> orders(id) NOT NULL,
+  rider_id UUID -> app_users(id) NOT NULL,
+  offered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,                -- expiry per brief (TTL default 30s)
+  status PENDING|ACCEPTED|EXPIRED|DECLINED DEFAULT PENDING,
+  UNIQUE (order_id) WHERE status = 'PENDING'      -- one pending offer per order
+)
+
+riders_last_location (crash-recovery snapshot only, lazy off-request write)
 ```
 
-Constraints that encode the invariants:
+### Constraints that encode the invariants (§3 of CLAUDE.md)
 
-- **One order, one rider**: `rider_id` is one nullable column; the only writer
-  is `UPDATE ... SET rider_id=? WHERE status='OFFERED' AND rider_id=?` (the
-  rider the offer was made to) or `... WHERE status='CREATED' AND rider_id IS
-  NULL`. Two riders can never win because the row lock serializes the update
-  and the `WHERE` clause fails for the loser.
+- **One order, one rider**: `rider_id` is one nullable column; the assigning
+  conditional UPDATE (`WHERE status='READY' AND rider_id IS NULL`) plus the row
+  lock serializes concurrent accepts — the loser matches 0 rows. No Java lock.
 - **Rider capacity**: `CHECK (reserved_orders + active_orders <= capacity)` on
-  every `riders` row, plus the conditional `UPDATE ... WHERE reserved_orders +
-  active_orders < capacity` in dispatch.
-- **No rider on two active orders simultaneously**: partial unique index
-  `idx_one_active_order_per_rider ON orders(rider_id) WHERE status IN
-  ('ACCEPTED','PICKED_UP','DROPPED')`.
+  every `riders` row, plus the conditional reserve UPDATE. Several active orders
+  per rider allowed — there is NO one-active-order unique index (deliberate).
+- **One pending offer per order**: partial unique index on `offers(order_id)`
+  WHERE status='PENDING'.
 
-Indexes: `idx_orders_status_created(status, created_at)` for the dispatcher's
-FIFO scan; `idx_orders_rider` for rider lookup.
+Indexes:
+- `idx_orders_ready_unassigned(created_at) WHERE status='READY' AND rider_id IS NULL` — dispatcher FIFO scan.
+- `idx_orders_rider(rider_id) WHERE rider_id IS NOT NULL` — rider lookup.
+
+---
 
 ## 2. Order state machine
 
-States: `CREATED → OFFERED → ACCEPTED → PICKED_UP → DROPPED → COMPLETED`, plus
-terminal `CANCELLED`.
+Exactly as in the brief: `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`,
+plus terminal `CANCELLED`.
 
-| From | Trigger (guard in SQL) | To | Who |
-|---|---|---|---|
-| CREATED | dispatcher offers, capacity available | OFFERED | dispatcher |
-| OFFERED | rider accept, `offered_at + ttl > now()` | ACCEPTED | rider |
-| OFFERED | rider declines / lapses | CREATED (rider_id cleared) | rider / sweeper |
-| ACCEPTED | rider marks arrival | PICKED_UP | rider |
-| PICKED_UP | rider marks drop-off | DROPPED | rider |
-| DROPPED | system confirms payment | COMPLETED | system |
-| CREATED/OFFERED | customer cancels | CANCELLED | customer |
-| OFFERED | offer TTL expires | CREATED | sweeper |
+| From | → | To | Trigger (guard) | Who |
+|---|---|---|---|---|
+| PLACED | → | ACCEPTED | restaurant accepts | restaurant |
+| ACCEPTED | → | READY | food ready | restaurant |
+| READY | → | ACCEPTED | dispatcher offers, rider accepts within 30s TTL | dispatcher / rider |
+| ACCEPTED | → | PICKED_UP | rider marks pickup | rider |
+| PICKED_UP | → | DELIVERED | rider marks drop-off | rider |
+| PLACED/ACCEPTED/READY | → | CANCELLED | customer cancels (not yet picked up) | customer |
 
-**Cancellation rules**
-- Customer may cancel while `CREATED` or `OFFERED` → order becomes `CANCELLED`
-  (terminal), capacity reservation released.
-- After `ACCEPTED`, cancellation goes through support (ticket created; any fee
-  is a support decision — the brief is silent, see §6).
-- Rider may decline an `OFFERED` offer → order returns to `CREATED` and is
-  re-dispatched to the next eligible rider.
-- `COMPLETED` and `CANCELLED` are terminal — no transitions out.
+`CANCELLED` and `DELIVERED` are terminal — no transitions out.
+
+After `PICKED_UP`, cancellation goes through support (fee is a support
+decision; the brief is silent, see §7).
+
+---
 
 ## 3. Dispatch flow (never inside an HTTP request)
 
-HTTP never runs dispatch logic. `/api/dispatch/trigger` only records intent;
-the work happens in `DispatchScheduler` (`@Scheduled`) and the Redis Streams
+HTTP never runs dispatch logic. `/api/orders` only records intent (PLACED
+order); `/api/orders/{id}/status` lets the restaurant move it to READY. The
+offer work happens in `DispatchScheduler` (`@Scheduled`) and the Redis Streams
 consumer on app JVM threads.
 
-1. **Pick** — scheduler scans `orders WHERE status='CREATED' ORDER BY
-   created_at` (FIFO).
-2. **Capacity check** — for each eligible online rider:
+1. **Pick** — scheduler scans `orders WHERE status='READY' AND rider_id IS NULL
+   ORDER BY created_at` (FIFO).
+2. **Radius search** — nearest available ONLINE rider via Redis GEO
+   (`GEORADIUS / GEOSEARCH`) around the order's pickup location.
+3. **Capacity check** — per candidate rider:
    `UPDATE riders SET reserved_orders=reserved_orders+1 WHERE id=? AND
    reserved_orders + active_orders < capacity`. If 0 rows updated, rider is
-   full — try the next rider.
-3. **Offer** — `UPDATE orders SET status='OFFERED', rider_id=?, offered_at=now()
-   WHERE id=? AND status='CREATED' AND rider_id IS NULL`. One offer at a time
-   per order (the `WHERE` makes it atomic). On success, append an offer event
-   `{orderId, riderId, offeredAt, ttl}` to Redis Stream `dispatch:offers` in
-   consumer group `dispatchers`, and start the offer TTL clock.
-4. **Accept** — rider posts accept → `UPDATE orders SET status='ACCEPTED' WHERE
-   id=? AND status='OFFERED' AND rider_id=? AND offered_at + ttl > now()`;
-   then `riders: reserved_orders-1, active_orders+1`. Stream entry is
-   acknowledged (XACK).
-5. **Offer timeout** — a sweeper (another `@Scheduled` job) flips `OFFERED`
-   orders older than TTL back to `CREATED` (`rider_id = NULL`) so the next
-   scheduler cycle re-offers them.
-6. **Late accept** — if `offered_at + ttl <= now()` the accept update matches
-   0 rows → HTTP 409 `OFFER_EXPIRED`; the order is already back in `CREATED`
-   (or will be swept) and goes to the next rider. An accept for a different
-   rider or non-`OFFERED` order also matches 0 rows → 409.
+   full — try the next nearest rider.
+4. **Offer** — insert an `offers` row (PENDING, `expires_at = now() + 30s`) and
+   append `{orderId, riderId, offeredAt, ttl}` to Redis Stream
+   `dispatch:offers` in consumer group `dispatchers`, **only after the DB
+   commit** (onSuccess / transaction synchronization), so a crash never leaves
+   a stream offer with no DB row.
+5. **Accept** — rider posts accept → conditional UPDATE flipping the order
+   `READY → ACCEPTED` and setting `rider_id`, guarded by `rider_id IS NULL`
+   and `expires_at > now()`; then `riders: reserved_orders-1,
+   active_orders+1`; stream entry XACK'd, offer status → ACCEPTED.
+6. **Offer timeout (30s)** — sweeper flips expired PENDING offers to EXPIRED and
+   returns the order to READY (rider_id stays NULL) so it is re-offered to the
+   next rider.
+7. **Late accept** — if `expires_at <= now()` the accept conditional UPDATE
+   matches 0 rows → HTTP 409 `OFFER_EXPIRED` / `LATE_ACCEPT`; the order is
+   already back in READY (or swept) and goes to the next rider.
 
-**Crash recovery (dispatch survives restarts)**
-- Offer state lives in the Redis Stream + `orders` table, not in JVM memory.
+### Crash recovery
+
+- Offer state lives in PostgreSQL (`offers` + `orders`) plus the Redis Stream,
+  not in JVM memory.
 - On restart, pending unacked stream entries are reclaimed with `XAUTOCLAIM`
   after the visibility timeout and re-offered.
-- Orders stuck in `OFFERED` across a crash are swept back to `CREATED` by the
-  periodic sweeper (idempotent: the conditional UPDATE is a no-op if another
-  instance already moved the row).
-- Assumption (§6): one app instance runs the scheduled dispatcher.
+- Orders stuck with a PENDING expired offer across a crash are swept back to
+  READY by the periodic sweeper (idempotent conditional UPDATE).
+- Assumption (§7): one app instance runs the scheduled dispatcher.
 
-## 4. How location writes scale
+---
 
-Every rider location ping (`POST /api/riders/{id}/location`) does exactly two
-Redis commands — **zero PostgreSQL writes**:
+## 4. Rider locations (scale)
+
+Every rider location ping (`POST /api/riders/{id}/location`, every 5s) does
+exactly two Redis commands — **zero PostgreSQL writes**:
 
 - `GEOADD rider:locations <lon> <lat> <id>` — O(log N), current position.
-- `XADD rider:locations:<id> * ... MAXLEN ~ 1000` — O(1) amortised, location
-  history for replay.
+- `XADD rider:locations:<id> * ... MAXLEN ~1000` — O(1) amortised history.
 
-PostgreSQL is amortised: a background flusher (every 30s, off-request) reads
-the latest position per rider and batch-upserts `riders_last_location`.
+Riders silent for 60s go offline: `last_seen_at` older than now()-60s → status
+OFFLINE (sweeper or read-time check); offline riders receive no offers.
 
-- Tracking `GET /api/tracking/orders/{id}` reads Redis first (sub-millisecond),
-  falls back to the Postgres snapshot.
-- Write amplification: N pings/s = 2N Redis commands and ~0 Postgres writes per
-  ping; Postgres write cost is independent of ping frequency.
+PostgreSQL is amortised: a background flusher (off-request) batch-upserts the
+latest position per rider into `riders_last_location`.
 
-## 5. Packaging
+Write amplification: N pings/s = 2N Redis commands and ~0 Postgres writes per
+ping; Postgres write cost is independent of ping frequency.
+
+---
+
+## 5. Live tracking (SSE) with ETA
+
+`GET /api/orders/{id}/track` opens an SSE channel (WebSocket alternative
+documented in README). It streams the assigned rider's latest position from
+Redis GEO (fall back to `riders_last_location`) plus order status, and an ETA
+that updates as the rider moves. ETA is computed from distance/speed, never
+invented.
+
+---
+
+## 6. Payments
+
+Mock provider posts `POST /api/payments/webhook` with body
+`{"id","type":"payment.succeeded","data":{"order_id","amount"}}` and header
+`X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(whsec_aiopen_r2_test, "<t>.<raw body>")>`.
+
+- Verify the HMAC signature; reject forged webhooks (401).
+- Replay protection: reject duplicate `id` (idempotent processing — store
+  processed webhook ids).
+- Only mark the order payable / advance toward DELIVERED after payment succeeds.
+- Idempotent: redelivery of the same webhook id does not double-count.
+
+Order creation is idempotent via the `Idempotency-Key` header
+(`orders.idempotency_key UNIQUE`).
+
+---
+
+## 7. AI support
+
+`POST /api/support/ask` answers "where is my order?" and "why is it late?" from
+real order data through tool calls (DB lookups of order/status/rider location),
+never inventing a status. Also classifies delay reasons for ops.
+
+---
+
+## 8. Packaging
 
 One JAR (`com.rideapp:ride-app`), feature packages under `com.rideapp`:
-`common` (error envelope, global handler, trace filter), `auth`, `order`,
-`rider`, `dispatch`, `tracking`, `payment`, `support`, `eval`. No shared
-in-memory state between features — features talk through the DB (source of
-truth) and Redis (locations + streams).
+`common` (error envelope, global handler, trace filter), `order`, `rider`,
+`dispatch`, `tracking`, `payment`, `support`, `eval`, `auth` (deferred).
+No shared in-memory state between features — features talk through the DB
+(source of truth) and Redis (locations + streams).
 
-## 6. Assumptions where the brief is silent
+---
+
+## 9. Assumptions where the brief is silent
 
 | # | Assumption |
 |---|---|
 | A1 | Offer TTL default 30 s (`OFFER_TTL_SECONDS`, configurable). |
-| A2 | Orders are offered to **one eligible rider at a time** (FIFO by `created_at`), not broadcast to all riders. Lapsed offers go to the next rider. |
-| A3 | Default rider capacity = 3; configurable per rider row. |
-| A4 | Only riders with `status='ONLINE'` receive offers. |
-| A5 | UUID primary keys (`pgcrypto.gen_random_uuid()`); extension enabled in V1. |
-| A6 | One app instance runs the scheduled dispatcher (single deployable replica; no leader election). |
-| A7 | Tracking is poll-based `GET` (no SSE/WebSocket yet). |
-| A8 | Post-acceptance cancellation flow (fees, support) is undefined → stubbed tickets, no money moved. |
-| A9 | JWT `JWT_SECRET` default is insecure local-only; production must set it via env. |
-| A10 | Payment provider not integrated — `payment` package is a skeleton stub. |
+| A2 | Default rider capacity = 2 (mirrors eval hook `rider_capacity: 2`), configurable per rider row. |
+| A3 | Only riders with `status='ONLINE'` receive offers. |
+| A4 | UUID primary keys (`pgcrypto.gen_random_uuid()`); extension enabled in V1. |
+| A5 | One app instance runs the scheduled dispatcher (single deployable replica; no leader election). |
+| A6 | Offers live in the `offers` table; order status has no OFFERED state (order stays READY while an offer is pending). |
+| A7 | `total` stored in cents. |
+| A8 | JWT `JWT_SECRET` default insecure local-only; production must set via env. Auth (M1) is deferred in this phase. |
+| A9 | Webhook secret for tests is `whsec_aiopen_r2_test`, set via env on deployment. |
+| A10 | Eval actors hook and rider-offers/payments-webhook test hooks are enabled via env flag on deployment. |

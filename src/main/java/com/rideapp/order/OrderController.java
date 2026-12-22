@@ -12,10 +12,12 @@ import org.springframework.web.bind.annotation.RestController;
 import io.swagger.v3.oas.annotations.tags.Tag;
 
 /**
- * Skeleton order controller. The real create path inserts one
- * {@code orders} row with status CREATED (the dispatcher assigns a rider
- * off-request — see DESIGN §3). Cancel is a conditional UPDATE so an order is
- * never cancelled twice.
+ * Skeleton order controller (brief contract endpoints, not yet implemented).
+ * create:  POST /api/orders with an Idempotency-Key header — inserts one
+ *          orders row in PLACED state; rider assignment is dispatch's job and
+ *          never runs inside this HTTP handler.
+ * get:     GET /api/orders/{id} — returns id, status, total.
+ * Cancel is not part of the brief contract and was removed here.
  */
 @Tag(name = "order")
 @RestController
@@ -24,7 +26,7 @@ public class OrderController {
 
   public record CreateOrderRequest(String customerId, String pickup, String dropoff) {}
 
-  public record OrderResponse(String id, String status, String riderId) {}
+  public record OrderResponse(String id, String status, String total) {}
 
   @PostMapping
   public ResponseEntity<OrderResponse> create(@RequestBody CreateOrderRequest request) {
@@ -34,10 +36,5 @@ public class OrderController {
   @GetMapping("/{id}")
   public ResponseEntity<OrderResponse> get(@PathVariable String id) {
     throw new WebException(ErrorCode.NOT_IMPLEMENTED, "order lookup is not implemented yet");
-  }
-
-  @PostMapping("/{id}/cancel")
-  public ResponseEntity<Void> cancel(@PathVariable String id) {
-    throw new WebException(ErrorCode.NOT_IMPLEMENTED, "order cancellation is not implemented yet");
   }
 }

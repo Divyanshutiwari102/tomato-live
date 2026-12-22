@@ -1,12 +1,21 @@
-# CLAUDE.md — ride-app
+# CLAUDE.md — ride-app (Tomato Live)
 
 This file is the single source of truth for how to work in this repository and
 what the graders test (live deployment + 20-minute code walkthrough).
 **You must be able to explain every line you change.** Write simple, readable
 code. No clever abstractions. If you add a line, you own it.
 
-There is no separate `BRIEF.md` file — the requirements below *are* the brief:
-this CLAUDE.md plus `docs/DESIGN.md`.
+The authoritative requirements live in `docs/BRIEF.md` (the brief). This file
+plus `docs/DESIGN.md` are derived from it. Where the brief is silent, the
+assumption is listed explicitly in DESIGN.md §6.
+
+---
+
+## Submission rules (live deployment + repo)
+
+- The public GitHub repo must contain **README.md** and **ARCHITECTURE.md**.
+- The deployed live link must **work without me** and stay up until **31 Jan 2027**.
+- Keep these rules visible in both `CLAUDE.md` and `docs/DESIGN.md`.
 
 ---
 
@@ -19,7 +28,7 @@ this CLAUDE.md plus `docs/DESIGN.md`.
 | Build | Maven | 3.9.9 | runs on any JDK 11+ |
 | Database (source of truth) | PostgreSQL | 15 (runtime/JDBC 42.7.15) | JDBC 42.7.x supports 21 |
 | Cache / queue | Redis | 7 (GEO + Streams) | Lettuce (Boot managed) |
-| Migrations | Flyway | Boot managed (11.x); PostgreSQL type via flyway-database-postgresql 11.7.2 runtime | runs on 21 |
+| Migrations | Flyway | Boot managed (11.x); flyway-database-postgresql 11.7.2 runtime | runs on 21 |
 | Security | Spring Security + JWT | jjwt 0.12.7 | Java 11+ |
 | API docs | springdoc-openapi | 2.10.2 | Spring Boot 3.x; UI at `/docs` |
 | Validation | spring-boot-starter-validation | Boot managed | Jakarta Bean Validation 3 |
@@ -27,20 +36,54 @@ this CLAUDE.md plus `docs/DESIGN.md`.
 Repository is a **one-deployable modular monolith, packages by feature**:
 `com.rideapp.{common, auth, order, rider, dispatch, tracking, payment, support, eval}`.
 
+> **Phase note (this commit):** features are deliberately NOT implemented yet
+> (per brief instruction "do not implement features"). Endpoints named in the
+> brief exist as 501 NOT_IMPLEMENTED skeletons so `/docs` stays truthful; the
+> auth feature (M1 JWT) is deferred. Only `/health` and `/docs` are fully
+> implemented. The next phase implements the features below.
+
+---
+
+## Roles
+
+Four brief roles (JWT auth, M1): **customer, restaurant, rider, admin**.
+
+`app_users.role` is CHECK-constrained to `('CUSTOMER','RESTAURANT','RIDER','ADMIN')`.
+
+---
+
+## Order state machine (exactly as in the brief)
+
+`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, plus terminal `CANCELLED`.
+
+| From | To | Trigger / guard | Who |
+|---|---|---|---|
+| PLACED | ACCEPTED | restaurant accepts order | restaurant |
+| ACCEPTED | READY | food ready | restaurant |
+| READY | ACCEPTED | dispatcher offers → rider accepts within 30s | dispatcher / rider |
+| ACCEPTED | PICKED_UP | rider marks pickup | rider |
+| PICKED_UP | DELIVERED | rider marks drop-off | rider |
+| PLACED / ACCEPTED / READY | CANCELLED | customer cancels (cancellation rules) | customer |
+
+`CANCELLED` and `DELIVERED` are terminal.
+
+Cancellation rules: a customer may cancel while the order is not yet picked up;
+once `PICKED_UP`/terminal, cancellation goes through support.
+
 ---
 
 ## Invariants (non-negotiable, enforced in PostgreSQL — never in-memory locks)
 
 1. **One order never has two riders.**
-   `orders.rider_id` is a single nullable column. An offer/assignment is one
-   conditional UPDATE:
+   `orders.rider_id` is a single nullable column. Assignment is one conditional
+   UPDATE:
 
    ```sql
-   UPDATE orders SET status='OFFERED', rider_id=?, offered_at=now()
-   WHERE id=? AND status='CREATED' AND rider_id IS NULL
+   UPDATE orders SET rider_id=?, status='ACCEPTED'
+   WHERE id=? AND status='READY' AND rider_id IS NULL
    ```
 
-   The DB row lock + `WHERE` clause serializes concurrent offers. No
+   The DB row lock + `WHERE` clause serializes concurrent accepts. No
    `synchronized`, no `ReentrantLock`, no `ConcurrentHashMap` in Java for this.
 
 2. **A rider's reserved + active orders never exceed capacity.**
@@ -51,12 +94,31 @@ Repository is a **one-deployable modular monolith, packages by feature**:
    ```
 
    Backstopped by `CHECK (reserved_orders + active_orders <= capacity)` on
-   `riders`.
+   `riders`. Several active orders per rider are allowed — there is NO
+   one-active-order unique index (deliberate, per the brief).
 
-3. Dispatch **never runs inside an HTTP request**. HTTP endpoints only record
+3. **Dispatch never runs inside an HTTP request.** HTTP endpoints only record
    intent (create order, accept offer, update location). Dispatch runs in
    `DispatchScheduler` (`@Scheduled`, app JVM thread) and the Redis Streams
    consumer — both off the request threads.
+
+---
+
+## Design requirements (covered in docs/DESIGN.md)
+
+- 4 roles and who can do each order-state transition (§order states above)
+- An **offers** table with `offer_id` and `expiry` (`expires_at`)
+- Rider capacity from the eval hook (`POST /api/eval/actors rider_capacity`);
+  several active orders per rider allowed (no one-active-order unique index)
+- **Redis Streams** dispatch queue, fed only **after the DB commit**, with
+  recovery (XAUTOCLAIM of unacked entries + sweeper)
+- **30s offer timeout**, late accept rejected, **60s rider offline** (silent
+  pings), **radius search** for nearest rider
+- **SSE tracking** with rider location, status, and **ETA** that updates
+- **Payment webhook** signature verification + replay protection
+- **Idempotency-Key** on order creation
+- **AI support** (`POST /api/support/ask`) via tool calls, grounded in real
+  order data, never inventing a status
 
 ---
 
@@ -64,18 +126,15 @@ Repository is a **one-deployable modular monolith, packages by feature**:
 
 | Method | Path | Feature | Notes |
 |---|---|---|---|
-| POST | `/api/auth/register` | auth | skeleton stub |
-| POST | `/api/auth/login` | auth | skeleton stub, issues JWT later |
-| POST | `/api/orders` | order | skeleton stub |
-| GET | `/api/orders/{id}` | order | skeleton stub |
-| POST | `/api/orders/{id}/cancel` | order | skeleton stub |
-| POST | `/api/riders` | rider | skeleton stub |
+| POST | `/api/orders` | order | **Idempotency-Key** header; skeleton stub |
+| POST | `/api/orders/{id}/status` | order | skeleton stub |
 | POST | `/api/riders/{id}/location` | rider | writes to Redis GEO (not Postgres) |
-| POST | `/api/dispatch/trigger` | dispatch | skeleton stub — triggers off-request dispatch |
-| GET | `/api/tracking/orders/{id}` | tracking | skeleton stub |
-| POST | `/api/payments/{orderId}` | payment | skeleton stub |
-| POST | `/api/support/tickets` | support | skeleton stub |
-| POST | `/api/eval/ratings` | eval | skeleton stub |
+| POST | `/api/riders/{id}/offers/{offerId}/accept` | dispatch | skeleton stub |
+| GET | `/api/orders/{id}` | order | skeleton stub |
+| GET | `/api/orders/{id}/track` | tracking | SSE channel (or WebSocket documented in README) |
+| POST | `/api/payments/webhook` | payment | signed webhook; secret `whsec_aiopen_r2_test` |
+| POST | `/api/eval/actors` | eval | test hook; env-flagged on deployment |
+| GET | `/api/riders/{id}/offers` | dispatch | test hook |
 | GET | `/health` | — | always implemented |
 | GET | `/docs` | — | springdoc UI |
 | GET | `/v3/api-docs` | — | OpenAPI JSON |
@@ -105,13 +164,19 @@ handler maps it to the envelope above. Trace id comes from header
 
 ---
 
-## Test hooks (for the automated black-box tests; `test` profile only)
+## Test hooks (for the automated black-box tests; per brief)
 
 | Hook | Path | Behavior |
 |---|---|---|
-| Reset | `POST /api/test/reset` | `TRUNCATE app_users, riders, orders RESTART IDENTITY CASCADE` |
-| Seed | `POST /api/test/seed` | inserts fixture riders (capacity 3) + `CREATED` orders |
-| Test auth | `X-Test-User` / `X-Test-Roles` headers | `TestAuthFilter` builds an authentication from headers; JWT not required |
+| Eval actors | `POST /api/eval/actors` | `{"riders":n,"restaurants":n,"customers":n,"near":{"lat","lng"},"rider_capacity":2}` → riders/restaurants/customers with id+token; enable via env flag on deployment |
+| Rider offers | `GET /api/riders/{id}/offers` | `{"offers":[{"offer_id","order_id"}]}` |
+| Payment webhook | `POST /api/payments/webhook` | body `{"id","type":"payment.succeeded","data":{"order_id","amount"}}`, header `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")>`; secret `whsec_aiopen_r2_test` |
+
+>The `POST /api/test/reset` and `POST /api/test/seed` hooks plus `TestAuthFilter`
+>were removed in this phase (they belong to the old skeleton). They are not part
+>of the brief and are deferred along with feature implementation.
+
+---
 
 Run locally:
 ```

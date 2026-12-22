@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
-import org.springframework.test.web.servlet.MockMvc;
 
 import com.rideapp.config.SecurityConfig;
 
@@ -13,14 +12,15 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * /health is always implemented; this test pins that contract.
+ * /health is always implemented; this test pins that contract. Auth (M1) is a
+ * deferred feature so /health requires no authentication.
  */
 @WebMvcTest(HealthController.class)
 @Import(SecurityConfig.class)
 class HealthControllerTest {
 
   @Autowired
-  private MockMvc mockMvc;
+  private org.springframework.test.web.servlet.MockMvc mockMvc;
 
   @Test
   void healthReturnsUp() throws Exception {
@@ -30,9 +30,7 @@ class HealthControllerTest {
   }
 
   @Test
-  void protectedRouteWithoutBearerReturnsTokenError() throws Exception {
-    mockMvc.perform(get("/protected"))
-        .andExpect(status().isUnauthorized())
-        .andExpect(jsonPath("$.error.code").value("TOKEN_INVALID"));
+  void healthIsPubliclyAccessible() throws Exception {
+    mockMvc.perform(get("/health")).andExpect(status().isOk());
   }
 }
