@@ -79,6 +79,14 @@ public class EvalActorsController {
       jdbc.update(
           "INSERT INTO app_users (id, email, role, password_hash) VALUES (CAST(:id AS uuid), :email, 'RESTAURANT', :hash)",
           params(id, email, dummyHash));
+      // Store the restaurant's pickup location from "near" so dispatch can find
+      // the nearest restaurant for an order (brief §Location store).
+      jdbc.update(
+          "INSERT INTO restaurants (id, latitude, longitude) VALUES (CAST(:id AS uuid), :lat, :lng)",
+          new MapSqlParameterSource()
+              .addValue("id", id)
+              .addValue("lat", req.near.lat)
+              .addValue("lng", req.near.lng));
       outRestaurants.add(new PlainActor(id, jwtService.generateToken(id, email, "RESTAURANT")));
     }
     for (int i = 0; i < req.customers; i++) {

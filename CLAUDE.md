@@ -102,6 +102,12 @@ once `PICKED_UP`/terminal, cancellation goes through support.
    `DispatchScheduler` (`@Scheduled`, app JVM thread) and the Redis Streams
    consumer — both off the request threads.
 
+   **Idle app must not query Postgres.** Schedulers must not poll Postgres when
+   there is no work (offers sweep, re-dispatch, location sweeper). They only
+   act when Redis/or the DB signals pending work. Render/Neon computes are
+   billed by active time; an idle app holding a connection burns free compute
+   hours. Hikari `minimum-idle=0` and `/health` never touches Postgres.
+
 ---
 
 ## Design requirements (covered in docs/DESIGN.md)

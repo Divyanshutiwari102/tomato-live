@@ -59,6 +59,13 @@ offers (
 )
 
 riders_last_location (crash-recovery snapshot only, lazy off-request write)
+restaurants (
+  id UUID PK -> app_users(id),      -- Flyway V2
+  name TEXT,
+  latitude DOUBLE PRECISION NOT NULL,
+  longitude DOUBLE PRECISION NOT NULL,
+  updated_at TIMESTAMPTZ
+)  -- index on (latitude, longitude) for nearest-restaurant search
 ```
 
 ### Constraints that encode the invariants (§3 of CLAUDE.md)
@@ -224,3 +231,6 @@ No shared in-memory state between features — features talk through the DB
 | A11 | Eval actors hook enabled via `eval.hooks-enabled` (`EVAL_HOOKS_ENABLED=true`); returns signed JWT per actor so tests can call protected endpoints. |
 | A9 | Webhook secret for tests is `whsec_aiopen_r2_test`, set via env on deployment. |
 | A10 | Eval actors hook and rider-offers/payments-webhook test hooks are enabled via env flag on deployment. |
+| A11 | Render/Neon free tier: Hikari `minimum-idle=0` so an idle app holds no Postgres connection (Neon compute hours are billed by active time). `/health` never touches Postgres. |
+| A12 | Schedulers must not poll Postgres when there is no work (offer sweeper, re-dispatch, location sweeper only act on Redis/signaled pending work). |
+| A13 | Container runs in 512 MB RAM: JVM `-Xmx384m` + Serial GC; Hikari `max-pool-size=5`. |

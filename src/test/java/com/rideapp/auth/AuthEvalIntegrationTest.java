@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.TestPropertySource;
@@ -51,6 +52,9 @@ class AuthEvalIntegrationTest {
 
   @Autowired
   private ObjectMapper objectMapper;
+
+  @Autowired
+  private NamedParameterJdbcTemplate jdbc;
 
   private JsonNode parse(String body) throws Exception {
     return objectMapper.readTree(body);
@@ -192,6 +196,32 @@ class AuthEvalIntegrationTest {
         .getContentAsString()).path("riders").get(0).path("id").asText();
 
     assertThat(id2).isNotEqualTo(id1);
+  }
+
+  @Test
+  void evalActorsStoresRestaurantLocationFromNear() throws Exception {
+    String body = objectMapper.writeValueAsString(new ActorsRequest(0, 1, 0,
+        new Near(12.97, 77.59), 2));
+
+    String id = parse(mockMvc.perform(post("/api/eval/actors")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body))
+        .andExpect(status().isOk())
+        .andReturn()
+        .getResponse()
+        .getContentAsString()).path("restaurants").get(0).path("id").asText();
+
+    Double lat = jdbc.queryForObject(
+        "SELECT latitude FROM restaurants WHERE id = CAST(:id AS uuid)",
+        new org.springframework.jdbc.core.namedparam.MapSqlParameterSource()
+            .addValue("id", id), Double.class);
+    Double lng = jdbc.queryForObject(
+        "SELECT longitude FROM restaurants WHERE id = CAST(:id AS uuid)",
+        new org.springframework.jdbc.core.namedparam.MapSqlParameterSource()
+            .addValue("id", id), Double.class);
+
+    assertThat(lat).isEqualTo(12.97);
+    assertThat(lng).isEqualTo(77.59);
   }
 
   @Test

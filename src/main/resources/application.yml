@@ -4,7 +4,10 @@ spring:
     username: ${DB_USERNAME:rideapp}
     password: ${DB_PASSWORD:rideapp}
     hikari:
-      max-pool-size: 10
+      max-pool-size: 5
+      # Neon free tier has limited compute hours; never keep idle connections
+      # open so an idle app does not hold a Postgres connection (and compute).
+      minimum-idle: 0
   flyway:
     enabled: true
     locations: classpath:db/migration
@@ -27,6 +30,10 @@ springdoc:
 jwt:
   secret: ${JWT_SECRET:dev-insecure-secret-change-me-in-production}
   ttl-seconds: ${JWT_TTL_SECONDS:86400}
+# Payment webhook shared secret configured on deployment (Render Key Value or env).
+payment:
+  webhook:
+    secret: ${PAYMENT_WEBHOOK_SECRET:whsec_insecure_change_me_in_production}
 offer:
   ttl-seconds: ${OFFER_TTL_SECONDS:30}
 

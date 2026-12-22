@@ -46,9 +46,10 @@ public class AuthService {
         "INSERT INTO app_users (id, email, role, password_hash) VALUES (CAST(:id AS uuid), :email, :role, :hash)",
         params(id, email, role, hash));
     if ("RIDER".equalsIgnoreCase(role)) {
+      // cap must bind as an Integer (not the String default) for the integer capacity column.
       jdbc.update(
           "INSERT INTO riders (id, capacity) VALUES (CAST(:id AS uuid), :cap)",
-          new MapSqlParameterSource().addValue("id", id).addValue("cap", DEFAULT_RIDER_CAPACITY));
+          new MapSqlParameterSource().addValue("id", id).addValue("cap", Integer.valueOf(DEFAULT_RIDER_CAPACITY)));
     }
     return new AppUser(id, email.toLowerCase(), role.toUpperCase());
   }

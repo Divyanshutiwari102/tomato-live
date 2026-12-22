@@ -42,7 +42,7 @@ public class AdminSeeder implements CommandLineRunner {
       jdbc.update(
           "INSERT INTO app_users (id, email, role, password_hash) VALUES (CAST(:id AS uuid), :email, 'ADMIN', :hash)",
           new MapSqlParameterSource()
-              .addValue("id", java.util.UUID.randomUUID())
+              .addValue("id", java.util.UUID.randomUUID().toString())
               .addValue("email", adminEmail.toLowerCase())
               .addValue("hash", passwordEncoder.encode(adminPassword)));
     }
