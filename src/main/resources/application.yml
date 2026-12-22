@@ -1,0 +1,39 @@
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/rideapp}
+    username: ${DB_USERNAME:rideapp}
+    password: ${DB_PASSWORD:rideapp}
+    hikari:
+      max-pool-size: 10
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+  mvc:
+    pathmatch:
+      matching-strategy: ant_path_matcher
+    throw-exception-if-no-handler-found: true
+server:
+  port: ${PORT:8080}
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /docs
+    operations-sorter: alpha
+jwt:
+  secret: ${JWT_SECRET:dev-insecure-secret-change-me-in-production}
+  ttl-seconds: ${JWT_TTL_SECONDS:86400}
+offer:
+  ttl-seconds: ${OFFER_TTL_SECONDS:30}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: always
