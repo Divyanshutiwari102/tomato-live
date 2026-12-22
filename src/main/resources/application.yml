@@ -29,6 +29,9 @@ jwt:
   ttl-seconds: ${JWT_TTL_SECONDS:86400}
 offer:
   ttl-seconds: ${OFFER_TTL_SECONDS:30}
+
+eval:
+  hooks-enabled: ${EVAL_HOOKS_ENABLED:false}
 management:
   endpoints:
     web:

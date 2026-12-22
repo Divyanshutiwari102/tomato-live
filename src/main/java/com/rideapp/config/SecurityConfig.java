@@ -1,30 +1,51 @@
 package com.rideapp.config;
 
+import com.rideapp.auth.JwtAccessDeniedHandler;
+import com.rideapp.auth.JwtAuthEntryPoint;
+import com.rideapp.auth.JwtAuthenticationFilter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 
 /**
- * Security scaffold. JWT auth with the four brief roles
- * (customer, restaurant, rider, admin) is a deferred feature — M1 is listed in
- * CLAUDE.md but not implemented in this phase — so every request is permitted
- * for now and endpoints return 501 NOT_IMPLEMENTED until their feature lands.
- *
- * The "accept any bearer token" skeleton filter
- * (config.BearerTokenAuthenticationFilter) and the test-only
- * TestAuthFilter were deleted per the brief; real jjwt verification is wired
- * here during the auth feature.
+ * M1 security: stateless JWT auth. Auth/register/login/eval and docs are public;
+ * every other endpoint requires a valid bearer token. Role authorities come
+ * from the JWT (ROLE_CUSTOMER / ROLE_RESTAURANT / ROLE_RIDER / ROLE_ADMIN).
  */
 @Configuration
+@EnableMethodSecurity(prePostEnabled = true)
 public class SecurityConfig {
 
   @Bean
-  public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+  public SecurityFilterChain filterChain(HttpSecurity http,
+                                         JwtAuthenticationFilter jwtFilter,
+                                         JwtAuthEntryPoint entryPoint,
+                                         JwtAccessDeniedHandler accessDeniedHandler)
+      throws Exception {
     http.csrf(csrf -> csrf.disable())
         .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-        .authorizeHttpRequests(auth -> auth.anyRequest().permitAll());
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
+            .requestMatchers("/api/eval/actors",
+                "/health", "/error", "/docs**", "/v3/api-docs/**", "/swagger-ui/**")
+            .permitAll()
+            .anyRequest().authenticated())
+        .exceptionHandling(eh -> eh
+            .authenticationEntryPoint(entryPoint)
+            .accessDeniedHandler(accessDeniedHandler))
+        .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
     return http.build();
+  }
+
+  @Bean
+  public PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder();
   }
 }

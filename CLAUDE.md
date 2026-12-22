@@ -36,11 +36,11 @@ assumption is listed explicitly in DESIGN.md §6.
 Repository is a **one-deployable modular monolith, packages by feature**:
 `com.rideapp.{common, auth, order, rider, dispatch, tracking, payment, support, eval}`.
 
-> **Phase note (this commit):** features are deliberately NOT implemented yet
-> (per brief instruction "do not implement features"). Endpoints named in the
-> brief exist as 501 NOT_IMPLEMENTED skeletons so `/docs` stays truthful; the
-> auth feature (M1 JWT) is deferred. Only `/health` and `/docs` are fully
-> implemented. The next phase implements the features below.
+> **Phase note:** M1 auth (JWT) and the eval hook are implemented in this
+> commit. Remaining brief features (order lifecycle, dispatch, tracking,
+> payment webhook, AI support) are deliberately not implemented yet; their
+> endpoints exist as 501 NOT_IMPLEMENTED skeletons so `/docs` stays truthful.
+> Only `/health`, `/docs`, auth, and eval are fully implemented.
 
 ---
 
@@ -58,7 +58,7 @@ Four brief roles (JWT auth, M1): **customer, restaurant, rider, admin**.
 
 | From | To | Trigger / guard | Who |
 |---|---|---|---|
-| PLACED | ACCEPTED | restaurant accepts order | restaurant |
+| PLACED | ACCEPTED | restaurant accepts, only after payment succeeds (M6) | restaurant |
 | ACCEPTED | READY | food ready | restaurant |
 | READY | ACCEPTED | dispatcher offers → rider accepts within 30s | dispatcher / rider |
 | ACCEPTED | PICKED_UP | rider marks pickup | rider |
@@ -126,6 +126,10 @@ once `PICKED_UP`/terminal, cancellation goes through support.
 
 | Method | Path | Feature | Notes |
 |---|---|---|---|
+| POST | `/api/auth/register` | auth | public; role ∈ {customer, restaurant, rider}, never admin; issues JWT |
+| POST | `/api/auth/login` | auth | validates credentials; issues JWT |
+| GET | `/api/auth/me` | auth | authenticated any role; returns caller profile |
+| GET | `/api/auth/admin/me` | auth | ADMIN only; demonstrates role checks (403 for non-admin) |
 | POST | `/api/orders` | order | **Idempotency-Key** header; skeleton stub |
 | POST | `/api/orders/{id}/status` | order | skeleton stub |
 | POST | `/api/riders/{id}/location` | rider | writes to Redis GEO (not Postgres) |
@@ -155,7 +159,7 @@ once `PICKED_UP`/terminal, cancellation goes through support.
 
 `error.code` values (enum `common.ErrorCode`): `VALIDATION_FAILED`,
 `MISSING_PARAMETER`, `RESOURCE_NOT_FOUND`, `INVALID_CREDENTIALS`,
-`TOKEN_INVALID`, `ORDER_ALREADY_ASSIGNED`, `RIDER_CAPACITY_EXCEEDED`,
+`TOKEN_INVALID`, `FORBIDDEN`, `ORDER_ALREADY_ASSIGNED`, `RIDER_CAPACITY_EXCEEDED`,
 `OFFER_EXPIRED`, `LATE_ACCEPT`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
 
 All controllers throw `common.WebException(errorCode, message)`; the global

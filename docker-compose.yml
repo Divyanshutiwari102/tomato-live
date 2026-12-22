@@ -5,6 +5,7 @@ services:
       POSTGRES_USER: rideapp
       POSTGRES_PASSWORD: rideapp
       POSTGRES_DB: rideapp
+      TZ: "UTC"
     ports:
       - "5432:5432"
     volumes:
@@ -39,6 +40,10 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       JWT_SECRET: dev-insecure-secret-change-me-in-production
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: Str0ngAdmin!
+      EVAL_HOOKS_ENABLED: "true"
+      TZ: "UTC"
     depends_on:
       postgres:
         condition: service_healthy

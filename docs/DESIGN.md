@@ -85,7 +85,7 @@ plus terminal `CANCELLED`.
 
 | From | → | To | Trigger (guard) | Who |
 |---|---|---|---|---|
-| PLACED | → | ACCEPTED | restaurant accepts | restaurant |
+| PLACED | → | ACCEPTED | payment webhook succeeded (M6) + restaurant accepts | restaurant |
 | ACCEPTED | → | READY | food ready | restaurant |
 | READY | → | ACCEPTED | dispatcher offers, rider accepts within 30s TTL | dispatcher / rider |
 | ACCEPTED | → | PICKED_UP | rider marks pickup | rider |
@@ -93,6 +93,9 @@ plus terminal `CANCELLED`.
 | PLACED/ACCEPTED/READY | → | CANCELLED | customer cancels (not yet picked up) | customer |
 
 `CANCELLED` and `DELIVERED` are terminal — no transitions out.
+
+PLACED → ACCEPTED requires the payment webhook to have succeeded first (M6);
+payment is checked at this transition, not repeated before DELIVERED.
 
 After `PICKED_UP`, cancellation goes through support (fee is a support
 decision; the brief is silent, see §7).
@@ -199,8 +202,8 @@ never inventing a status. Also classifies delay reasons for ops.
 ## 8. Packaging
 
 One JAR (`com.rideapp:ride-app`), feature packages under `com.rideapp`:
-`common` (error envelope, global handler, trace filter), `order`, `rider`,
-`dispatch`, `tracking`, `payment`, `support`, `eval`, `auth` (deferred).
+`common` (error envelope, global handler, trace filter), `auth`,
+`order`, `rider`, `dispatch`, `tracking`, `payment`, `support`, `eval`.
 No shared in-memory state between features — features talk through the DB
 (source of truth) and Redis (locations + streams).
 
@@ -217,6 +220,7 @@ No shared in-memory state between features — features talk through the DB
 | A5 | One app instance runs the scheduled dispatcher (single deployable replica; no leader election). |
 | A6 | Offers live in the `offers` table; order status has no OFFERED state (order stays READY while an offer is pending). |
 | A7 | `total` stored in cents. |
-| A8 | JWT `JWT_SECRET` default insecure local-only; production must set via env. Auth (M1) is deferred in this phase. |
+| A8 | JWT `JWT_SECRET` default insecure local-only; production must set via env. M1 auth is implemented (register/login/JWT/role checks); admin is seeded from `ADMIN_EMAIL`/`ADMIN_PASSWORD` env vars, public registration cannot create an admin. |
+| A11 | Eval actors hook enabled via `eval.hooks-enabled` (`EVAL_HOOKS_ENABLED=true`); returns signed JWT per actor so tests can call protected endpoints. |
 | A9 | Webhook secret for tests is `whsec_aiopen_r2_test`, set via env on deployment. |
 | A10 | Eval actors hook and rider-offers/payments-webhook test hooks are enabled via env flag on deployment. |

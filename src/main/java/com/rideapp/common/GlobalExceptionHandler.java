@@ -2,7 +2,9 @@ package com.rideapp.common;
 
 import org.slf4j.MDC;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -23,6 +25,14 @@ public class GlobalExceptionHandler {
     return build(ex.code(), ex.code().status().value(), ex.getMessage(), request);
   }
 
+  @ExceptionHandler(AccessDeniedException.class)
+  public ResponseEntity<ErrorResponse> handle(AccessDeniedException ex,
+                                              HttpServletRequest request) {
+    // Method-security denials (@PreAuthorize) escape the filter chain; map them
+    // to the same 403 envelope the access-denied handler writes for filter-level denials.
+    return build(ErrorCode.FORBIDDEN, 403, "access denied", request);
+  }
+
   @ExceptionHandler(MethodArgumentNotValidException.class)
   public ResponseEntity<ErrorResponse> handle(MethodArgumentNotValidException ex,
                                               HttpServletRequest request) {
@@ -31,6 +41,13 @@ public class GlobalExceptionHandler {
         .findFirst()
         .orElse("invalid request");
     return build(ErrorCode.VALIDATION_FAILED, 400, message, request);
+  }
+
+  @ExceptionHandler(HttpMessageNotReadableException.class)
+  public ResponseEntity<ErrorResponse> handle(HttpMessageNotReadableException ex,
+                                              HttpServletRequest request) {
+    return build(ErrorCode.VALIDATION_FAILED, 400,
+        "malformed JSON request: " + firstMessage(ex), request);
   }
 
   @ExceptionHandler(MissingServletRequestParameterException.class)
@@ -72,5 +89,10 @@ public class GlobalExceptionHandler {
   /** Never leak exception internals (stack traces, SQL) to the client. */
   private String sanitize(String message) {
     return message == null ? "unexpected error" : message;
+  }
+
+  private String firstMessage(HttpMessageNotReadableException ex) {
+    String msg = ex.getMessage();
+    return msg == null ? "malformed JSON" : msg;
   }
 }
