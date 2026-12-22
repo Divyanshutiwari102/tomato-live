@@ -233,4 +233,4 @@ No shared in-memory state between features — features talk through the DB
 | A10 | Eval actors hook and rider-offers/payments-webhook test hooks are enabled via env flag on deployment. |
 | A11 | Render/Neon free tier: Hikari `minimum-idle=0` so an idle app holds no Postgres connection (Neon compute hours are billed by active time). `/health` never touches Postgres. |
 | A12 | Schedulers must not poll Postgres when there is no work (offer sweeper, re-dispatch, location sweeper only act on Redis/signaled pending work). |
-| A13 | Container runs in 512 MB RAM: JVM `-Xmx384m` + Serial GC; Hikari `max-pool-size=5`. |
+| A13 | Container runs in 512 MB RAM: JVM `-Xmx256m` + Serial GC; Hikari `max-pool-size=5`. |

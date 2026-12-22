@@ -22,7 +22,7 @@ EXPOSE 8080
 # Optional: PORT (default 8080), ADMIN_EMAIL, ADMIN_PASSWORD, EVAL_HOOKS_ENABLED,
 # PAYMENT_WEBHOOK_SECRET.
 ENTRYPOINT ["java", \
-  "-Xmx384m", \
+  "-Xmx256m", \
   "-XX:MaxRAMPercentage=75.0", \
   "-XX:+UseSerialGC", \
   "-Djava.security.egd=file:/dev/./urandom", \
