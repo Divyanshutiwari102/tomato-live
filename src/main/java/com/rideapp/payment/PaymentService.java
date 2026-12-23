@@ -2,10 +2,14 @@ package com.rideapp.payment;
 
 import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
+import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.util.UUID;
 
 /**
  * M6: processes a payment webhook exactly once. The event id is deduplicated at
@@ -25,15 +29,22 @@ public class PaymentService {
   /** Why: handle one webhook event idempotently — replays return without side effects. */
   @Transactional
   public Outcome handle(String eventId, long receivedAt, String type, String orderId,
-                        Integer amount) {
-    // Reject webhooks for orders that do not exist.
-    Integer orderTotal = jdbc.queryForObject(
-        "SELECT total FROM orders WHERE id = CAST(:id AS uuid)",
-        new MapSqlParameterSource().addValue("id", orderId), Integer.class);
+                        BigDecimal amount) {
+    requireUuid(orderId, "order_id");
+    // Reject webhooks for orders that do not exist (404, never a 500).
+    BigDecimal orderTotal;
+    try {
+      orderTotal = jdbc.queryForObject(
+          "SELECT total FROM orders WHERE id = CAST(:id AS uuid)",
+          new MapSqlParameterSource().addValue("id", orderId), BigDecimal.class);
+    } catch (EmptyResultDataAccessException e) {
+      throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "unknown order_id in webhook");
+    }
     if (orderTotal == null) {
       throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "unknown order_id in webhook");
     }
-    if ("payment.succeeded".equals(type) && !amount.equals(orderTotal)) {
+    if ("payment.succeeded".equals(type)
+        && amount != null && amount.compareTo(orderTotal) != 0) {
       throw new WebException(ErrorCode.VALIDATION_FAILED,
           "webhook amount " + amount + " does not match order total " + orderTotal);
     }
@@ -57,6 +68,17 @@ public class PaymentService {
       return Outcome.PROCESSED;
     }
     return Outcome.PROCESSED;
+  }
+
+  private static void requireUuid(String value, String field) {
+    if (value == null || value.isBlank()) {
+      throw new WebException(ErrorCode.VALIDATION_FAILED, field + " is required");
+    }
+    try {
+      UUID.fromString(value);
+    } catch (IllegalArgumentException e) {
+      throw new WebException(ErrorCode.VALIDATION_FAILED, "invalid " + field);
+    }
   }
 
   public enum Outcome {

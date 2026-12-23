@@ -63,7 +63,7 @@ public class AuthController {
   public ResponseEntity<UserResponse> me(Authentication authentication) {
     String userId = authentication.getName();
     var user = jdbc.queryForObject(
-        "SELECT id, email, role FROM app_users WHERE id=:id",
+        "SELECT id, email, role FROM app_users WHERE id = CAST(:id AS uuid)",
         new MapSqlParameterSource().addValue("id", userId),
         (rs, rowNum) -> new UserResponse(rs.getString("id"), rs.getString("email"), rs.getString("role")));
     if (user == null) {
@@ -78,7 +78,7 @@ public class AuthController {
   public ResponseEntity<UserResponse> adminMe(Authentication authentication) {
     String userId = authentication.getName();
     var user = jdbc.queryForObject(
-        "SELECT id, email, role FROM app_users WHERE id=:id",
+        "SELECT id, email, role FROM app_users WHERE id = CAST(:id AS uuid)",
         new MapSqlParameterSource().addValue("id", userId),
         (rs, rowNum) -> new UserResponse(rs.getString("id"), rs.getString("email"), rs.getString("role")));
     return ResponseEntity.ok(user);

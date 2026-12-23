@@ -8,6 +8,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
@@ -52,7 +53,7 @@ public class PaymentWebhookController {
     String type = node.path("type").asText();
     JsonNode data = node.path("data");
     String orderId = data.path("order_id").asText();
-    Integer amount = data.path("amount").isNumber() ? data.path("amount").asInt() : null;
+    BigDecimal amount = data.path("amount").isNumber() ? data.path("amount").decimalValue() : null;
     if (eventId.isBlank() || type.isBlank() || orderId.isBlank() || amount == null) {
       throw new WebException(ErrorCode.VALIDATION_FAILED, "webhook body missing id/type/data.order_id/data.amount");
     }

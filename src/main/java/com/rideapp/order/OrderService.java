@@ -4,7 +4,6 @@ import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -14,7 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationAdapter;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.security.MessageDigest;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -23,9 +22,10 @@ import java.util.UUID;
  * Order lifecycle (M2): create orders in PLACED state, idempotently per
  * (customer, idempotency key); role- and owner-gated status transitions done
  * with single conditional UPDATEs (PostgreSQL row lock serialization, never
- * Java locks). When an order becomes READY it is published to the Redis
- * dispatch stream only after the DB commit; the dispatch worker itself is not
- * built yet (M4).
+ * Java locks). A valid transition attempted by the wrong role or non-owner
+ * returns 403; an illegal state change returns 409. When an order becomes
+ * READY it is published to the Redis dispatch stream only after the DB commit;
+ * the dispatch worker itself is not built yet (M4).
  */
 @Service
 public class OrderService {
@@ -48,28 +48,33 @@ public class OrderService {
   }
 
   public record OrderRow(String id, String customerId, String restaurantId, String riderId,
-                         String status, Integer total, Boolean paid,
+                         String status, BigDecimal total, Boolean paid,
                          String idempotencyBodyHash, Double dropLat, Double dropLng) {}
 
   private static final org.springframework.jdbc.core.RowMapper<OrderRow> MAPPER =
       (rs, rowNum) -> new OrderRow(
           rs.getString("id"), rs.getString("customer_id"), rs.getString("restaurant_id"),
-          rs.getString("rider_id"), rs.getString("status"), rs.getInt("total"),
+          rs.getString("rider_id"), rs.getString("status"), rs.getBigDecimal("total"),
           rs.getBoolean("paid"), rs.getString("idempotency_body_hash"),
           rs.getObject("drop_lat", Double.class), rs.getObject("drop_lng", Double.class));
 
   /** Why: create a PLACED order; same key + same body returns the same order, same key + different body returns 409. */
   @Transactional
-  public OrderRow create(String customerId, String restaurantId, String items, Integer total,
+  public OrderRow create(String customerId, String restaurantId, String items, BigDecimal total,
                          Double dropLat, Double dropLng, String idempotencyKey, String bodyHash) {
+    requireUuid(customerId, "customer_id");
+    requireUuid(restaurantId, "restaurant_id");
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
       throw new WebException(ErrorCode.MISSING_PARAMETER, "idempotency key required");
+    }
+    if (total == null) {
+      total = BigDecimal.ZERO;
     }
     String id = UUID.randomUUID().toString();
     Integer rows = jdbc.update(
         "INSERT INTO orders (id, customer_id, restaurant_id, items, total, drop_lat, drop_lng, " +
         "status, idempotency_key, idempotency_body_hash, paid, version, created_at, updated_at) " +
-        "VALUES (CAST(:id AS uuid), :customerId, CAST(:restaurantId AS uuid), :items, :total, " +
+        "VALUES (CAST(:id AS uuid), CAST(:customerId AS uuid), CAST(:restaurantId AS uuid), :items, :total, " +
         ":dropLat, :dropLng, 'PLACED', :key, :bodyHash, FALSE, 0, now(), now()) " +
         "ON CONFLICT (customer_id, idempotency_key) DO NOTHING",
         new MapSqlParameterSource()
@@ -83,7 +88,7 @@ public class OrderService {
             .addValue("key", idempotencyKey)
             .addValue("bodyHash", bodyHash));
     if (rows == null || rows == 0) {
-      // The unique index on (customer_id, idempotency_key) serializes concurrent
+      // The unique constraint on (customer_id, idempotency_key) serializes concurrent
       // inserts; the loser lands here and reads the winner's row.
       OrderRow existing = findByCustomerKey(customerId, idempotencyKey);
       if (!bodyHash.equals(existing.idempotencyBodyHash())) {
@@ -97,6 +102,7 @@ public class OrderService {
 
   /** Why: return an order for lookup, after the caller's access right was checked. */
   public OrderRow findById(String id) {
+    requireUuid(id, "order_id");
     try {
       return jdbc.queryForObject(
           "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
@@ -119,6 +125,7 @@ public class OrderService {
   /** Why: advance an order one step through its state machine, guarded by role, owner and current status. */
   @Transactional
   public OrderRow transition(String orderId, String userId, String role, String toStatus) {
+    requireUuid(orderId, "order_id");
     OrderRow order = findById(orderId);
     String from = order.status();
     String allowed = NEXT.get(from);
@@ -127,53 +134,71 @@ public class OrderService {
           "order " + orderId + " cannot move from " + from + " to " + toStatus);
     }
 
-    String sql;
+    // A valid transition attempted by the wrong role or non-owner is 403.
     switch (toStatus) {
       case "ACCEPTED":
         if (!"RESTAURANT".equals(role) || !order.restaurantId().equals(userId)) {
-          throw new WebException(ErrorCode.INVALID_TRANSITION,
+          throw new WebException(ErrorCode.FORBIDDEN,
               "only the restaurant that owns the order can accept it");
         }
         if (!Boolean.TRUE.equals(order.paid())) {
           throw new WebException(ErrorCode.INVALID_TRANSITION,
               "order can be accepted only after payment has succeeded");
         }
+        break;
+      case "READY":
+        if (!"RESTAURANT".equals(role) || !order.restaurantId().equals(userId)) {
+          throw new WebException(ErrorCode.FORBIDDEN,
+              "only the restaurant that owns the order can mark it ready");
+        }
+        break;
+      case "PICKED_UP":
+        // riderId may be null; userId.equals(null) is false, so no NPE here.
+        if (!"RIDER".equals(role) || !userId.equals(order.riderId())) {
+          throw new WebException(ErrorCode.FORBIDDEN,
+              "only the assigned rider can mark the order picked up");
+        }
+        break;
+      case "DELIVERED":
+        if (!"RIDER".equals(role) || !userId.equals(order.riderId())) {
+          throw new WebException(ErrorCode.FORBIDDEN,
+              "only the assigned rider can mark the order delivered");
+        }
+        break;
+      case "CANCELLED":
+        if (!"CUSTOMER".equals(role) || !order.customerId().equals(userId)) {
+          throw new WebException(ErrorCode.FORBIDDEN,
+              "only the customer who owns the order can cancel it");
+        }
+        break;
+      default:
+        throw new WebException(ErrorCode.INVALID_TRANSITION, "unknown status: " + toStatus);
+    }
+
+    String sql;
+    switch (toStatus) {
+      case "ACCEPTED":
         sql = "UPDATE orders SET status='ACCEPTED', version=version+1, updated_at=now() " +
             "WHERE id = CAST(:id AS uuid) AND restaurant_id = CAST(:userId AS uuid) " +
             "AND status='PLACED' AND paid = TRUE";
         break;
       case "READY":
-        if (!"RESTAURANT".equals(role) || !order.restaurantId().equals(userId)) {
-          throw new WebException(ErrorCode.INVALID_TRANSITION,
-              "only the restaurant that owns the order can mark it ready");
-        }
         sql = "UPDATE orders SET status='READY', version=version+1, updated_at=now() " +
             "WHERE id = CAST(:id AS uuid) AND restaurant_id = CAST(:userId AS uuid) " +
             "AND status='ACCEPTED'";
         break;
       case "PICKED_UP":
-        if (!"RIDER".equals(role) || !order.riderId().equals(userId)) {
-          throw new WebException(ErrorCode.INVALID_TRANSITION,
-              "only the assigned rider can mark the order picked up");
-        }
+        // Advance from READY (not ACCEPTED); rider_id IS NULL cannot match a real rider id.
         sql = "UPDATE orders SET status='PICKED_UP', version=version+1, updated_at=now() " +
             "WHERE id = CAST(:id AS uuid) AND rider_id = CAST(:userId AS uuid) " +
-            "AND status='ACCEPTED'";
+            "AND status='READY'";
         break;
       case "DELIVERED":
-        if (!"RIDER".equals(role) || !order.riderId().equals(userId)) {
-          throw new WebException(ErrorCode.INVALID_TRANSITION,
-              "only the assigned rider can mark the order delivered");
-        }
         sql = "UPDATE orders SET status='DELIVERED', version=version+1, updated_at=now() " +
             "WHERE id = CAST(:id AS uuid) AND rider_id = CAST(:userId AS uuid) " +
             "AND status='PICKED_UP'";
         break;
       case "CANCELLED":
-        if (!"CUSTOMER".equals(role) || !order.customerId().equals(userId)) {
-          throw new WebException(ErrorCode.INVALID_TRANSITION,
-              "only the customer who owns the order can cancel it");
-        }
         sql = "UPDATE orders SET status='CANCELLED', version=version+1, updated_at=now() " +
             "WHERE id = CAST(:id AS uuid) AND customer_id = CAST(:userId AS uuid) " +
             "AND status IN ('PLACED', 'ACCEPTED', 'READY')";
@@ -210,5 +235,16 @@ public class OrderService {
           });
     }
     return findById(orderId);
+  }
+
+  private static void requireUuid(String value, String field) {
+    if (value == null || value.isBlank()) {
+      throw new WebException(ErrorCode.VALIDATION_FAILED, field + " is required");
+    }
+    try {
+      UUID.fromString(value);
+    } catch (IllegalArgumentException e) {
+      throw new WebException(ErrorCode.VALIDATION_FAILED, "invalid " + field);
+    }
   }
 }

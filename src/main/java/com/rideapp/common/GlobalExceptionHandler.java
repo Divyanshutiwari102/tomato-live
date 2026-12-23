@@ -1,5 +1,7 @@
 package com.rideapp.common;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -19,6 +21,8 @@ import java.time.Instant;
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+
+  private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
   @ExceptionHandler(WebException.class)
   public ResponseEntity<ErrorResponse> handle(WebException ex, HttpServletRequest request) {
@@ -66,6 +70,7 @@ public class GlobalExceptionHandler {
 
   @ExceptionHandler(Exception.class)
   public ResponseEntity<ErrorResponse> handle(Exception ex, HttpServletRequest request) {
+    log.error("unexpected error", ex);
     return build(ErrorCode.INTERNAL_ERROR, 500,
         "unexpected error: " + sanitize(ex.getMessage()), request);
   }

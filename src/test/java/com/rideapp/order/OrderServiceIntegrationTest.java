@@ -11,9 +11,15 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -36,7 +42,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
+@Testcontainers
 class OrderServiceIntegrationTest {
+
+  @Container
+  static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15");
+
+  @DynamicPropertySource
+  static void properties(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", postgres::getJdbcUrl);
+    registry.add("spring.datasource.username", postgres::getUsername);
+    registry.add("spring.datasource.password", postgres::getPassword);
+    registry.add("jwt.ttl-seconds", () -> "86400");
+  }
 
   @Autowired
   private MockMvc mockMvc;
@@ -104,10 +122,11 @@ class OrderServiceIntegrationTest {
     transitionExpectConflict(customerToken, orderId, "READY");
     transitionExpectConflict(customerToken, orderId, "DELIVERED");
     transitionExpectConflict(customerToken, orderId, "SHIPPED");
-    // A customer cannot accept (only the restaurant can).
-    transitionExpectConflict(customerToken, orderId, "ACCEPTED");
-    // A restaurant cannot cancel (only the customer can).
-    transitionExpectConflict(restaurantToken, orderId, "CANCELLED");
+    // A customer cannot accept (wrong role) and a restaurant cannot cancel
+    // (wrong role / non-owner): valid transitions attempted by the wrong caller
+    // are 403, while illegal state changes stay 409.
+    transitionExpectForbidden(customerToken, orderId, "ACCEPTED");
+    transitionExpectForbidden(restaurantToken, orderId, "CANCELLED");
 
     // The customer may cancel while PLACED.
     transitionOk(customerToken, orderId, "CANCELLED", "CANCELLED");
@@ -140,8 +159,8 @@ class OrderServiceIntegrationTest {
     jdbc.update("UPDATE orders SET rider_id = CAST(:rider AS uuid) WHERE id = CAST(:id AS uuid)",
         new MapSqlParameterSource().addValue("rider", rider.id()).addValue("id", orderId));
 
-    // Only the assigned rider may pick up / deliver.
-    transitionExpectConflict(customerToken, orderId, "PICKED_UP");
+    // Only the assigned rider may pick up: customer is the wrong role -> 403.
+    transitionExpectForbidden(customerToken, orderId, "PICKED_UP");
     transitionOk(riderToken, orderId, "PICKED_UP", "PICKED_UP");
     transitionExpectConflict(customerToken, orderId, "PICKED_UP");
     transitionExpectConflict(riderToken, orderId, "PICKED_UP"); // already PICKED_UP
@@ -198,7 +217,7 @@ class OrderServiceIntegrationTest {
     otherBody.put("restaurantId", restaurant2.id());
     MvcResult conflict = performCreate(customerToken, key, otherBody);
     assertThat(conflict.getResponse().getStatus()).isEqualTo(409);
-    assertThat(json(conflict).path("error.code").asText()).isEqualTo("IDEMPOTENCY_CONFLICT");
+    assertThat(json(conflict).path("error").path("code").asText()).isEqualTo("IDEMPOTENCY_CONFLICT");
 
     // Keys are scoped per customer: another customer with the same key gets a new order.
     Actor otherCustomer = register("cust2-" + uuid(), "pass1234", "CUSTOMER");
@@ -210,21 +229,23 @@ class OrderServiceIntegrationTest {
   /* ---------- helpers ---------- */
 
   private Map<String, Object> orderBody(Integer total) {
-    return Map.of(
+    // HashMap so callers can swap fields (e.g. same idempotency key, different body).
+    return new HashMap<>(Map.of(
         "restaurantId", restaurantId,
         "items", "[{\"name\":\"item\",\"qty\":1}]",
         "total", total,
-        "dropLat", 12.97, "dropLng", 77.59);
+        "dropLat", 12.97, "dropLng", 77.59));
   }
 
   private MvcResult performCreate(String token, String key, Map<String, Object> body) {
     try {
-      return mockMvc.perform(post("/api/orders")
+      MvcResult result = mockMvc.perform(post("/api/orders")
               .header("Authorization", "Bearer " + token)
               .header("Idempotency-Key", key)
               .contentType(MediaType.APPLICATION_JSON)
               .content(objectMapper.writeValueAsString(body)))
           .andReturn();
+      return result;
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -252,6 +273,15 @@ class OrderServiceIntegrationTest {
             .contentType(MediaType.APPLICATION_JSON)
             .content("{\"status\":\"" + toStatus + "\"}"))
         .andExpect(status().isConflict())
+        .andExpect(jsonPath("$.error.code").isNotEmpty());
+  }
+
+  private void transitionExpectForbidden(String token, String orderId, String toStatus) throws Exception {
+    mockMvc.perform(post("/api/orders/" + orderId + "/status")
+            .header("Authorization", "Bearer " + token)
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"status\":\"" + toStatus + "\"}"))
+        .andExpect(status().isForbidden())
         .andExpect(jsonPath("$.error.code").isNotEmpty());
   }
 

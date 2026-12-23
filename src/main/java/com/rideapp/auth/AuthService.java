@@ -4,8 +4,6 @@ import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -92,6 +90,7 @@ public class AuthService {
     }
   }
 
+  @org.springframework.lang.NonNull
   private MapSqlParameterSource params(String id, String email, String role, String hash) {
     return new MapSqlParameterSource()
         .addValue("id", id)

@@ -33,7 +33,7 @@ jwt:
 # Payment webhook shared secret configured on deployment (Render Key Value or env).
 payment:
   webhook:
-    secret: ${PAYMENT_WEBHOOK_SECRET:whsec_insecure_change_me_in_production}
+    secret: ${PAYMENT_WEBHOOK_SECRET:whsec_aiopen_r2_test}
 offer:
   ttl-seconds: ${OFFER_TTL_SECONDS:30}
 
