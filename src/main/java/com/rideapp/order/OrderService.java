@@ -1,0 +1,214 @@
+package com.rideapp.order;
+
+import com.rideapp.common.ErrorCode;
+import com.rideapp.common.WebException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.EmptyResultDataAccessException;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationAdapter;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.security.MessageDigest;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Order lifecycle (M2): create orders in PLACED state, idempotently per
+ * (customer, idempotency key); role- and owner-gated status transitions done
+ * with single conditional UPDATEs (PostgreSQL row lock serialization, never
+ * Java locks). When an order becomes READY it is published to the Redis
+ * dispatch stream only after the DB commit; the dispatch worker itself is not
+ * built yet (M4).
+ */
+@Service
+public class OrderService {
+
+  private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
+  // Forward, legal transitions exactly as in the brief.
+  private static final Map<String, String> NEXT = Map.of(
+      "PLACED", "ACCEPTED,CANCELLED",
+      "ACCEPTED", "READY,CANCELLED",
+      "READY", "PICKED_UP,CANCELLED",
+      "PICKED_UP", "DELIVERED");
+
+  private final NamedParameterJdbcTemplate jdbc;
+  private final StringRedisTemplate redis;
+
+  public OrderService(NamedParameterJdbcTemplate jdbc, StringRedisTemplate redis) {
+    this.jdbc = jdbc;
+    this.redis = redis;
+  }
+
+  public record OrderRow(String id, String customerId, String restaurantId, String riderId,
+                         String status, Integer total, Boolean paid,
+                         String idempotencyBodyHash, Double dropLat, Double dropLng) {}
+
+  private static final org.springframework.jdbc.core.RowMapper<OrderRow> MAPPER =
+      (rs, rowNum) -> new OrderRow(
+          rs.getString("id"), rs.getString("customer_id"), rs.getString("restaurant_id"),
+          rs.getString("rider_id"), rs.getString("status"), rs.getInt("total"),
+          rs.getBoolean("paid"), rs.getString("idempotency_body_hash"),
+          rs.getObject("drop_lat", Double.class), rs.getObject("drop_lng", Double.class));
+
+  /** Why: create a PLACED order; same key + same body returns the same order, same key + different body returns 409. */
+  @Transactional
+  public OrderRow create(String customerId, String restaurantId, String items, Integer total,
+                         Double dropLat, Double dropLng, String idempotencyKey, String bodyHash) {
+    if (idempotencyKey == null || idempotencyKey.isBlank()) {
+      throw new WebException(ErrorCode.MISSING_PARAMETER, "idempotency key required");
+    }
+    String id = UUID.randomUUID().toString();
+    Integer rows = jdbc.update(
+        "INSERT INTO orders (id, customer_id, restaurant_id, items, total, drop_lat, drop_lng, " +
+        "status, idempotency_key, idempotency_body_hash, paid, version, created_at, updated_at) " +
+        "VALUES (CAST(:id AS uuid), :customerId, CAST(:restaurantId AS uuid), :items, :total, " +
+        ":dropLat, :dropLng, 'PLACED', :key, :bodyHash, FALSE, 0, now(), now()) " +
+        "ON CONFLICT (customer_id, idempotency_key) DO NOTHING",
+        new MapSqlParameterSource()
+            .addValue("id", id)
+            .addValue("customerId", customerId)
+            .addValue("restaurantId", restaurantId)
+            .addValue("items", items)
+            .addValue("total", total)
+            .addValue("dropLat", dropLat)
+            .addValue("dropLng", dropLng)
+            .addValue("key", idempotencyKey)
+            .addValue("bodyHash", bodyHash));
+    if (rows == null || rows == 0) {
+      // The unique index on (customer_id, idempotency_key) serializes concurrent
+      // inserts; the loser lands here and reads the winner's row.
+      OrderRow existing = findByCustomerKey(customerId, idempotencyKey);
+      if (!bodyHash.equals(existing.idempotencyBodyHash())) {
+        throw new WebException(ErrorCode.IDEMPOTENCY_CONFLICT,
+            "idempotency key already used with a different request body");
+      }
+      return existing;
+    }
+    return findById(id);
+  }
+
+  /** Why: return an order for lookup, after the caller's access right was checked. */
+  public OrderRow findById(String id) {
+    try {
+      return jdbc.queryForObject(
+          "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
+          "idempotency_body_hash, drop_lat, drop_lng FROM orders WHERE id = CAST(:id AS uuid)",
+          new MapSqlParameterSource().addValue("id", id), MAPPER);
+    } catch (EmptyResultDataAccessException e) {
+      throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "order not found");
+    }
+  }
+
+  private OrderRow findByCustomerKey(String customerId, String idempotencyKey) {
+    return jdbc.queryForObject(
+        "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
+        "idempotency_body_hash, drop_lat, drop_lng FROM orders " +
+        "WHERE customer_id = CAST(:customerId AS uuid) AND idempotency_key = :key",
+        new MapSqlParameterSource()
+            .addValue("customerId", customerId).addValue("key", idempotencyKey), MAPPER);
+  }
+
+  /** Why: advance an order one step through its state machine, guarded by role, owner and current status. */
+  @Transactional
+  public OrderRow transition(String orderId, String userId, String role, String toStatus) {
+    OrderRow order = findById(orderId);
+    String from = order.status();
+    String allowed = NEXT.get(from);
+    if (allowed == null || !List.of(allowed.split(",")).contains(toStatus)) {
+      throw new WebException(ErrorCode.INVALID_TRANSITION,
+          "order " + orderId + " cannot move from " + from + " to " + toStatus);
+    }
+
+    String sql;
+    switch (toStatus) {
+      case "ACCEPTED":
+        if (!"RESTAURANT".equals(role) || !order.restaurantId().equals(userId)) {
+          throw new WebException(ErrorCode.INVALID_TRANSITION,
+              "only the restaurant that owns the order can accept it");
+        }
+        if (!Boolean.TRUE.equals(order.paid())) {
+          throw new WebException(ErrorCode.INVALID_TRANSITION,
+              "order can be accepted only after payment has succeeded");
+        }
+        sql = "UPDATE orders SET status='ACCEPTED', version=version+1, updated_at=now() " +
+            "WHERE id = CAST(:id AS uuid) AND restaurant_id = CAST(:userId AS uuid) " +
+            "AND status='PLACED' AND paid = TRUE";
+        break;
+      case "READY":
+        if (!"RESTAURANT".equals(role) || !order.restaurantId().equals(userId)) {
+          throw new WebException(ErrorCode.INVALID_TRANSITION,
+              "only the restaurant that owns the order can mark it ready");
+        }
+        sql = "UPDATE orders SET status='READY', version=version+1, updated_at=now() " +
+            "WHERE id = CAST(:id AS uuid) AND restaurant_id = CAST(:userId AS uuid) " +
+            "AND status='ACCEPTED'";
+        break;
+      case "PICKED_UP":
+        if (!"RIDER".equals(role) || !order.riderId().equals(userId)) {
+          throw new WebException(ErrorCode.INVALID_TRANSITION,
+              "only the assigned rider can mark the order picked up");
+        }
+        sql = "UPDATE orders SET status='PICKED_UP', version=version+1, updated_at=now() " +
+            "WHERE id = CAST(:id AS uuid) AND rider_id = CAST(:userId AS uuid) " +
+            "AND status='ACCEPTED'";
+        break;
+      case "DELIVERED":
+        if (!"RIDER".equals(role) || !order.riderId().equals(userId)) {
+          throw new WebException(ErrorCode.INVALID_TRANSITION,
+              "only the assigned rider can mark the order delivered");
+        }
+        sql = "UPDATE orders SET status='DELIVERED', version=version+1, updated_at=now() " +
+            "WHERE id = CAST(:id AS uuid) AND rider_id = CAST(:userId AS uuid) " +
+            "AND status='PICKED_UP'";
+        break;
+      case "CANCELLED":
+        if (!"CUSTOMER".equals(role) || !order.customerId().equals(userId)) {
+          throw new WebException(ErrorCode.INVALID_TRANSITION,
+              "only the customer who owns the order can cancel it");
+        }
+        sql = "UPDATE orders SET status='CANCELLED', version=version+1, updated_at=now() " +
+            "WHERE id = CAST(:id AS uuid) AND customer_id = CAST(:userId AS uuid) " +
+            "AND status IN ('PLACED', 'ACCEPTED', 'READY')";
+        break;
+      default:
+        throw new WebException(ErrorCode.INVALID_TRANSITION, "unknown status: " + toStatus);
+    }
+
+    Integer rows = jdbc.update(sql,
+        new MapSqlParameterSource().addValue("id", orderId).addValue("userId", userId));
+    if (rows == null || rows == 0) {
+      throw new WebException(ErrorCode.INVALID_TRANSITION,
+          "transition rejected: order changed or guard not satisfied");
+    }
+
+    if ("READY".equals(toStatus)) {
+      // Publish to the Redis dispatch stream strictly after the DB commit so a
+      // crash never leaves a stream entry with no matching order row.
+      TransactionSynchronizationManager.registerSynchronization(
+          new TransactionSynchronizationAdapter() {
+            @Override
+            public void afterCommit() {
+              try {
+                Map<String, String> payload = Map.of(
+                    "orderId", orderId,
+                    "restaurantId", order.restaurantId(),
+                    "dropLat", String.valueOf(order.dropLat()),
+                    "dropLng", String.valueOf(order.dropLng()));
+                redis.opsForStream().add("dispatch:orders", payload);
+              } catch (Exception e) {
+                log.warn("failed to publish order {} to dispatch stream", orderId, e);
+              }
+            }
+          });
+    }
+    return findById(orderId);
+  }
+}

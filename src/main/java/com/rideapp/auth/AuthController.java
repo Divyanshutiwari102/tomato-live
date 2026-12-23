@@ -61,10 +61,10 @@ public class AuthController {
 
   @GetMapping("/me")
   public ResponseEntity<UserResponse> me(Authentication authentication) {
-    String email = authentication.getName();
+    String userId = authentication.getName();
     var user = jdbc.queryForObject(
-        "SELECT id, email, role FROM app_users WHERE email=:email",
-        new MapSqlParameterSource().addValue("email", email),
+        "SELECT id, email, role FROM app_users WHERE id=:id",
+        new MapSqlParameterSource().addValue("id", userId),
         (rs, rowNum) -> new UserResponse(rs.getString("id"), rs.getString("email"), rs.getString("role")));
     if (user == null) {
       throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "user not found");
@@ -76,10 +76,10 @@ public class AuthController {
   @GetMapping("/admin/me")
   @PreAuthorize("hasRole('ADMIN')")
   public ResponseEntity<UserResponse> adminMe(Authentication authentication) {
-    String email = authentication.getName();
+    String userId = authentication.getName();
     var user = jdbc.queryForObject(
-        "SELECT id, email, role FROM app_users WHERE email=:email",
-        new MapSqlParameterSource().addValue("email", email),
+        "SELECT id, email, role FROM app_users WHERE id=:id",
+        new MapSqlParameterSource().addValue("id", userId),
         (rs, rowNum) -> new UserResponse(rs.getString("id"), rs.getString("email"), rs.getString("role")));
     return ResponseEntity.ok(user);
   }

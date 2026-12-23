@@ -39,7 +39,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
       jwtService.parse(token).ifPresent(payload -> {
         var authorities = List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_" + payload.role()));
         var authentication = new UsernamePasswordAuthenticationToken(
-            payload.email(), null, authorities);
+            payload.userId(), null, authorities);
         authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
         SecurityContextHolder.getContext().setAuthentication(authentication);
       });

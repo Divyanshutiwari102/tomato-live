@@ -9,8 +9,10 @@ import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.provisioning.InMemoryUserDetailsManager;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 
@@ -33,6 +35,8 @@ public class SecurityConfig {
         .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
         .authorizeHttpRequests(auth -> auth
             .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
+            // The webhook is public — it is authenticated by its HMAC signature, not a bearer token.
+            .requestMatchers(HttpMethod.POST, "/api/payments/webhook").permitAll()
             .requestMatchers("/api/eval/actors",
                 "/health", "/error", "/docs**", "/v3/api-docs/**", "/swagger-ui/**")
             .permitAll()
@@ -47,5 +51,11 @@ public class SecurityConfig {
   @Bean
   public PasswordEncoder passwordEncoder() {
     return new BCryptPasswordEncoder();
+  }
+
+  /** Why: authentication is JWT-only (JwtAuthenticationFilter); an empty in-memory store prevents Spring Boot from auto-registering its default "user" account. */
+  @Bean
+  public UserDetailsService userDetailsService() {
+    return new InMemoryUserDetailsManager();
   }
 }
