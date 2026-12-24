@@ -4,6 +4,7 @@ import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -41,10 +42,13 @@ public class OrderService {
 
   private final NamedParameterJdbcTemplate jdbc;
   private final StringRedisTemplate redis;
+  private final ApplicationEventPublisher events;
 
-  public OrderService(NamedParameterJdbcTemplate jdbc, StringRedisTemplate redis) {
+  public OrderService(NamedParameterJdbcTemplate jdbc, StringRedisTemplate redis,
+                      ApplicationEventPublisher events) {
     this.jdbc = jdbc;
     this.redis = redis;
+    this.events = events;
   }
 
   public record OrderRow(String id, String customerId, String restaurantId, String riderId,
@@ -212,6 +216,13 @@ public class OrderService {
     if (rows == null || rows == 0) {
       throw new WebException(ErrorCode.INVALID_TRANSITION,
           "transition rejected: order changed or guard not satisfied");
+    }
+
+    if ("CANCELLED".equals(toStatus)) {
+      // Publish within the same transaction (before commit) so the dispatch
+      // listener expires any pending offer for this order atomically with the
+      // cancellation, freeing the rider's capacity.
+      events.publishEvent(new OrderCancelledEvent(orderId));
     }
 
     if ("READY".equals(toStatus)) {
