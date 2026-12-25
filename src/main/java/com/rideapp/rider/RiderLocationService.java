@@ -7,6 +7,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.List;
 
 /**
  * M3: rider location pings go to Redis only — GEOADD for radius search and a
@@ -54,5 +55,22 @@ public class RiderLocationService {
   public boolean isOnline(String riderId) {
     Long seen = lastSeenEpoch(riderId);
     return seen != null && (Instant.now().getEpochSecond() - seen) <= OFFLINE_AFTER_SECONDS;
+  }
+
+  /** Why: last known rider position (lat/lng) from Redis GEO, null if never pinged or Redis is down. */
+  public Point position(String riderId) {
+    if (riderId == null) {
+      return null;
+    }
+    try {
+      List<Point> positions = redis.opsForGeo().position(LOCATIONS_KEY, riderId);
+      if (positions == null || positions.isEmpty()) {
+        return null;
+      }
+      return positions.get(0);
+    } catch (Exception e) {
+      log.warn("failed to read position for rider {}", riderId, e);
+      return null;
+    }
   }
 }

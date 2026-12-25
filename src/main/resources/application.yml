@@ -37,6 +37,18 @@ payment:
 offer:
   ttl-seconds: ${OFFER_TTL_SECONDS:30}
 
+# M5 live tracking: heartbeat keeps idle SSE streams warm; eta-speed-kmh is the
+# assumed constant speed for the haversine-based ETA.
+tracking:
+  heartbeat-interval-seconds: ${TRACKING_HEARTBEAT_SECONDS:15}
+  eta-speed-kmh: ${TRACKING_ETA_SPEED_KMH:20}
+
+# M7 AI support: llm.api-key enables real LLM calls for POST /api/support/ask;
+# unset means deterministic template answers (no external call).
+llm:
+  api-key: ${LLM_API_KEY:}
+  model: ${LLM_MODEL:gemini-2.5-flash}
+
 eval:
   hooks-enabled: ${EVAL_HOOKS_ENABLED:false}
 management:

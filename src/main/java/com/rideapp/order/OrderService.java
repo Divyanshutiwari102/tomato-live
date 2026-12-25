@@ -53,14 +53,16 @@ public class OrderService {
 
   public record OrderRow(String id, String customerId, String restaurantId, String riderId,
                          String status, BigDecimal total, Boolean paid,
-                         String idempotencyBodyHash, Double dropLat, Double dropLng) {}
+                         String idempotencyBodyHash, Double dropLat, Double dropLng,
+                         java.time.Instant createdAt, java.time.Instant updatedAt) {}
 
   private static final org.springframework.jdbc.core.RowMapper<OrderRow> MAPPER =
       (rs, rowNum) -> new OrderRow(
           rs.getString("id"), rs.getString("customer_id"), rs.getString("restaurant_id"),
           rs.getString("rider_id"), rs.getString("status"), rs.getBigDecimal("total"),
           rs.getBoolean("paid"), rs.getString("idempotency_body_hash"),
-          rs.getObject("drop_lat", Double.class), rs.getObject("drop_lng", Double.class));
+          rs.getObject("drop_lat", Double.class), rs.getObject("drop_lng", Double.class),
+          toInstant(rs, "created_at"), toInstant(rs, "updated_at"));
 
   /** Why: create a PLACED order; same key + same body returns the same order, same key + different body returns 409. */
   @Transactional
@@ -110,7 +112,7 @@ public class OrderService {
     try {
       return jdbc.queryForObject(
           "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
-          "idempotency_body_hash, drop_lat, drop_lng FROM orders WHERE id = CAST(:id AS uuid)",
+          "idempotency_body_hash, drop_lat, drop_lng, created_at, updated_at FROM orders WHERE id = CAST(:id AS uuid)",
           new MapSqlParameterSource().addValue("id", id), MAPPER);
     } catch (EmptyResultDataAccessException e) {
       throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "order not found");
@@ -120,7 +122,7 @@ public class OrderService {
   private OrderRow findByCustomerKey(String customerId, String idempotencyKey) {
     return jdbc.queryForObject(
         "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
-        "idempotency_body_hash, drop_lat, drop_lng FROM orders " +
+        "idempotency_body_hash, drop_lat, drop_lng, created_at, updated_at FROM orders " +
         "WHERE customer_id = CAST(:customerId AS uuid) AND idempotency_key = :key",
         new MapSqlParameterSource()
             .addValue("customerId", customerId).addValue("key", idempotencyKey), MAPPER);
@@ -218,6 +220,16 @@ public class OrderService {
           "transition rejected: order changed or guard not satisfied");
     }
 
+    // Tell tracking subscribers about the status change — strictly after the
+    // DB commit, so a connected SSE client never sees a state that wasn't persisted.
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronizationAdapter() {
+          @Override
+          public void afterCommit() {
+            events.publishEvent(new OrderStatusChangedEvent(orderId, toStatus));
+          }
+        });
+
     if ("CANCELLED".equals(toStatus)) {
       // Publish within the same transaction (before commit) so the dispatch
       // listener expires any pending offer for this order atomically with the
@@ -256,6 +268,16 @@ public class OrderService {
       UUID.fromString(value);
     } catch (IllegalArgumentException e) {
       throw new WebException(ErrorCode.VALIDATION_FAILED, "invalid " + field);
+    }
+  }
+
+  /** Why: Postgres timestamptz won't map straight to Instant via getObject(..., Instant.class); read a Timestamp and convert via epoch millis instead. */
+  private static java.time.Instant toInstant(java.sql.ResultSet rs, String column) {
+    try {
+      java.sql.Timestamp ts = rs.getTimestamp(column);
+      return ts == null ? null : ts.toInstant();
+    } catch (java.sql.SQLException e) {
+      throw new WebException(ErrorCode.INTERNAL_ERROR, "cannot read timestamptz column " + column);
     }
   }
 }

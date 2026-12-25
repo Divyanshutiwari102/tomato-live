@@ -2,6 +2,7 @@ package com.rideapp.rider;
 
 import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
+import com.rideapp.tracking.TrackingService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -25,9 +26,11 @@ public class RiderController {
   public record LocationRequest(Double lat, Double lng, Double latitude, Double longitude) {}
 
   private final RiderLocationService locationService;
+  private final TrackingService tracking;
 
-  public RiderController(RiderLocationService locationService) {
+  public RiderController(RiderLocationService locationService, TrackingService tracking) {
     this.locationService = locationService;
+    this.tracking = tracking;
   }
 
   @PostMapping("/{id}/location")
@@ -51,6 +54,8 @@ public class RiderController {
       throw new WebException(ErrorCode.VALIDATION_FAILED, "lng must be between -180 and 180");
     }
     locationService.ping(id, lat, lng);
+    // Fan out the new position to tracking subscribers of the rider's orders.
+    tracking.onRiderPing(id);
     return ResponseEntity.ok().build();
   }
 
