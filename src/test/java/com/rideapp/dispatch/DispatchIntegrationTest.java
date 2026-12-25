@@ -101,7 +101,7 @@ class DispatchIntegrationTest {
     mockMvc.perform(post("/api/riders/" + actors[0] + "/location")
             .header("Authorization", "Bearer " + actors[1])
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"latitude\":12.97,\"longitude\":77.59}"))
+            .content("{\"lat\":12.97,\"lng\":77.59}"))
         .andExpect(status().isOk());
   }
 
@@ -113,7 +113,7 @@ class DispatchIntegrationTest {
     mockMvc.perform(post("/api/riders/" + actors[0] + "/location")
             .header("Authorization", "Bearer " + actors[3])
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"latitude\":12.97,\"longitude\":77.59}"))
+            .content("{\"lat\":12.97,\"lng\":77.59}"))
         .andExpect(status().isForbidden());
   }
 
@@ -125,18 +125,19 @@ class DispatchIntegrationTest {
     mockMvc.perform(post("/api/riders/" + actors[0] + "/location")
             .header("Authorization", "Bearer " + customer[1])
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"latitude\":12.97,\"longitude\":77.59}"))
+            .content("{\"lat\":12.97,\"lng\":77.59}"))
         .andExpect(status().isForbidden());
   }
 
   @Test
-  void locationPingRejectedWithBadCoordinates() throws Exception {
+  void locationPingRejectedWithOutOfRangeCoordinates() throws Exception {
     String[] actors = seedActors(1, 1, 2);
 
+    // lat 91 is out of [-90, 90] -> 400.
     mockMvc.perform(post("/api/riders/" + actors[0] + "/location")
             .header("Authorization", "Bearer " + actors[1])
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"latitude\":null,\"longitude\":77.59}"))
+            .content("{\"lat\":91,\"lng\":77.59}"))
         .andExpect(status().isBadRequest());
   }
 
@@ -440,6 +441,53 @@ class DispatchIntegrationTest {
   }
 
   @Test
+  void newRoundStartedAfterAllNearbyRidersOffered() throws Exception {
+    // Three riders, all online near the restaurant, capacity 1 each.
+    String[] actors = seedActors(3, 1, 1);
+    String r1 = actors[0], t1 = actors[1];
+    String r2 = actors[2], t2 = actors[3];
+    String r3 = actors[4], t3 = actors[5];
+    String restaurantId = actors[6], restaurantToken = actors[7];
+    String customerToken = registerCustomer()[1];
+
+    ping(t1, r1);
+    ping(t2, r2);
+    ping(t3, r3);
+
+    String orderId = placeOrder(customerToken, restaurantId, 2000);
+    succeededWebhook(orderId, 2000);
+    acceptStatus(restaurantToken, orderId, "ACCEPTED");
+    acceptStatus(restaurantToken, orderId, "READY");
+
+    // Each rider takes a turn in round 1; expire each offer so the next rider
+    // is offered. After all three are offered, the order is stuck in round 1.
+    String o1 = dispatch.offerOrder(orderId, null)
+        .orElseThrow(() -> new AssertionError("no first offer"));
+    String rA = riderOfOffer(o1);
+    dispatch.expireOffer(o1); // re-offers to the next rider
+
+    String rB = holderOf(orderId);
+    assertThat(rB).isNotEqualTo(rA);
+    String o2 = offerForRider(orderId, rB);
+    dispatch.expireOffer(o2); // re-offers to the next rider
+
+    String rC = holderOf(orderId);
+    assertThat(rC).isNotEqualTo(rA).isNotEqualTo(rB);
+    String o3 = offerForRider(orderId, rC);
+    dispatch.expireOffer(o3); // clears the last pending offer
+
+    // Round 1 is exhausted: every nearby rider was offered, so the next
+    // offerOrder returns empty while starting a new round.
+    assertThat(dispatch.offerOrder(orderId, null)).isEmpty();
+
+    // New round: every rider is offered again.
+    String o4 = dispatch.offerOrder(orderId, null)
+        .orElseThrow(() -> new AssertionError("no offer in new round"));
+    String rD = riderOfOffer(o4);
+    assertThat(rD).isIn(rA, rB, rC);
+  }
+
+  @Test
   void hundredOrdersTenRidersCapacity2NoRiderExceedsCapacity() throws Exception {
     int riders = 10, capacity = 2, orders = 100;
     String[] actors = seedActors(riders, 1, capacity);
@@ -622,7 +670,7 @@ class DispatchIntegrationTest {
     mockMvc.perform(post("/api/riders/" + riderId + "/location")
             .header("Authorization", "Bearer " + token)
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"latitude\":12.97,\"longitude\":77.59}"))
+            .content("{\"lat\":12.97,\"lng\":77.59}"))
         .andExpect(status().isOk());
   }
 

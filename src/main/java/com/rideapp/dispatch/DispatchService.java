@@ -32,6 +32,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -78,7 +79,7 @@ public class DispatchService {
 
   public record RiderRow(String id, int capacity) {}
   public record OfferRow(String offerId, String orderId, String riderId, String status) {}
-  public record OrderRef(String id, String restaurantId, String riderId, String status) {}
+  public record OrderRef(String id, String restaurantId, String riderId, String status, int round) {}
   public record RestaurantLoc(Double lat, Double lng) {}
 
   private static final RowMapper<RiderRow> RIDER_MAPPER =
@@ -90,7 +91,7 @@ public class DispatchService {
 
   private static final RowMapper<OrderRef> ORDER_MAPPER =
       (rs, rowNum) -> new OrderRef(rs.getString("id"), rs.getString("restaurant_id"),
-          rs.getString("rider_id"), rs.getString("status"));
+          rs.getString("rider_id"), rs.getString("status"), rs.getInt("round"));
 
   public DispatchService(OrderService orderService, NamedParameterJdbcTemplate jdbc,
                          StringRedisTemplate redis, RiderLocationService locationService,
@@ -129,18 +130,30 @@ public class DispatchService {
       return Optional.empty();
     }
 
-    // Never re-offer a rider who already has an offer (any status) for this
-    // order in this round.
-    Set<String> offered = offeredRidersForOrder(orderId);
+    int round = order.round();
+    // Riders already offered this order in the current round are not re-offered
+    // until a new round starts.
+    Set<String> offered = offeredRidersForOrder(orderId, round);
 
-    for (String riderId : nearbyRiders(pickup.lng(), pickup.lat())) {
-      if (exclude != null && exclude.contains(riderId)) {
-        continue;
-      }
+    // Online nearby riders (excluding ones already tried). Riders offline right
+    // now stay candidates — they may come online before the next sweep.
+    List<String> candidates = nearbyRiders(pickup.lng(), pickup.lat()).stream()
+        .filter(riderId -> {
+          if (exclude != null && exclude.contains(riderId)) {
+            return false;
+          }
+          return locationService.isOnline(riderId);
+        })
+        .toList();
+    // Every online nearby rider was already offered this round: bump the round
+    // so the next sweep re-offers from a clean set. Only a plain offerOrder
+    // (no excluded rider) starts a new round; a re-offer that skips the lapsed
+    // rider just defers and lets the plain sweep do the round bump.
+    boolean allOffered = exclude == null && !candidates.isEmpty()
+        && candidates.stream().allMatch(offered::contains);
+
+    for (String riderId : candidates) {
       if (offered.contains(riderId)) {
-        continue;
-      }
-      if (!locationService.isOnline(riderId)) {
         continue;
       }
       RiderRow rider = lockRider(riderId);
@@ -152,7 +165,7 @@ public class DispatchService {
       if (!hasCapacity(rider.id(), rider.capacity())) {
         continue;
       }
-      String offerId = insertOffer(orderId, riderId);
+      String offerId = insertOffer(orderId, riderId, round);
       long expiresAt = Instant.now().getEpochSecond() + ttlSeconds;
       try {
         redis.opsForZSet().add(EXPIRY_KEY, offerId, (double) expiresAt);
@@ -162,8 +175,13 @@ public class DispatchService {
       return Optional.of(offerId);
     }
 
-    // No available rider right now — retry after a backoff (Redis-only sweep,
-    // Postgres is touched again only when there is due work).
+    // No rider could take the order this round. If every online nearby rider was
+    // already offered, start a new round after a short delay so riders get another
+    // turn (e.g. once capacity frees up). Otherwise just retry — an offline rider
+    // may come online before the next sweep.
+    if (allOffered) {
+      advanceRound(order.id());
+    }
     deferRetry(orderId);
     return Optional.empty();
   }
@@ -246,7 +264,7 @@ public class DispatchService {
     OrderRef order;
     try {
       order = jdbc.queryForObject(
-          "SELECT id, restaurant_id, rider_id, status FROM orders WHERE id = CAST(:id AS uuid)",
+          "SELECT id, restaurant_id, rider_id, status, dispatch_round AS round FROM orders WHERE id = CAST(:id AS uuid)",
           new MapSqlParameterSource().addValue("id", offer.orderId()), ORDER_MAPPER);
     } catch (EmptyResultDataAccessException e) {
       return;
@@ -292,27 +310,6 @@ public class DispatchService {
           (double) (Instant.now().getEpochSecond() + RETRY_DELAY_SECONDS));
     } catch (Exception e) {
       log.warn("failed to defer retry for {}", orderId, e);
-    }
-  }
-
-  /** Why: after Redis data loss (or on startup), re-queue every READY order
-   *  without a rider or a pending offer so dispatch can run again. One-time;
-   *  not a periodic Postgres poll while idle. */
-  public void requeueReadyOrders() {
-    List<String> ids = jdbc.queryForList(
-        "SELECT o.id FROM orders o " +
-        "WHERE o.status = 'READY' AND o.rider_id IS NULL " +
-        "AND NOT EXISTS (" +
-        "  SELECT 1 FROM offers ofr WHERE ofr.order_id = o.id AND ofr.status = 'PENDING'" +
-        ")",
-        new MapSqlParameterSource(), String.class);
-    for (String id : ids) {
-      try {
-        redis.opsForStream().add(ORDERS_STREAM,
-            java.util.Map.of("orderId", id));
-      } catch (Exception e) {
-        log.warn("failed to re-queue order {}", id, e);
-      }
     }
   }
 
@@ -383,19 +380,22 @@ public class DispatchService {
   private OrderRef lockOrder(String orderId) {
     try {
       return jdbc.queryForObject(
-          "SELECT id, restaurant_id, rider_id, status FROM orders WHERE id = CAST(:id AS uuid) FOR UPDATE",
+          "SELECT id, restaurant_id, rider_id, status, dispatch_round AS round " +
+          "FROM orders WHERE id = CAST(:id AS uuid) FOR UPDATE",
           new MapSqlParameterSource().addValue("id", orderId), ORDER_MAPPER);
     } catch (EmptyResultDataAccessException e) {
       throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "order not found");
     }
   }
 
-  /** Why: riders who already have an offer (any status) for this order, so a
-   *  round does not re-offer them. */
-  private Set<String> offeredRidersForOrder(String orderId) {
+  /** Why: riders who already have an offer (any status) for this order in the
+   *  given round, so a round does not re-offer them. */
+  private Set<String> offeredRidersForOrder(String orderId, int round) {
+    MapSqlParameterSource params = new MapSqlParameterSource()
+        .addValue("id", orderId).addValue("round", round);
     List<String> rows = jdbc.queryForList(
-        "SELECT DISTINCT rider_id FROM offers WHERE order_id = CAST(:id AS uuid)",
-        new MapSqlParameterSource().addValue("id", orderId), String.class);
+        "SELECT DISTINCT rider_id FROM offers WHERE order_id = CAST(:id AS uuid) AND round = :round",
+        params, String.class);
     return rows == null ? Set.of() : Set.copyOf(rows);
   }
 
@@ -412,18 +412,87 @@ public class DispatchService {
     return (reserved == null ? 0 : reserved) + (active == null ? 0 : active) < capacity;
   }
 
-  private String insertOffer(String orderId, String riderId) {
+  private String insertOffer(String orderId, String riderId, int round) {
     String offerId = UUID.randomUUID().toString();
-    long expiresAt = Instant.now().getEpochSecond() + ttlSeconds;
+    long expiresAt = Instant.now().getEpochSecond() + ttlSeconds; // used for the Redis expiry set
     jdbc.update(
-        "INSERT INTO offers (offer_id, order_id, rider_id, offered_at, expires_at, status) " +
+        "INSERT INTO offers (offer_id, order_id, rider_id, offered_at, expires_at, status, round) " +
         "VALUES (CAST(:oid AS uuid), CAST(:id AS uuid), CAST(:rid AS uuid), now(), " +
-        "to_timestamp(:expiresAt), 'PENDING')",
+        "now() + (:ttl * interval '1 second'), 'PENDING', :round)",
         new MapSqlParameterSource()
             .addValue("oid", offerId)
             .addValue("id", orderId)
             .addValue("rid", riderId)
-            .addValue("expiresAt", expiresAt));
+            .addValue("round", round)
+            .addValue("ttl", ttlSeconds));
     return offerId;
+  }
+
+  /** Why: start a new offering round for an order once every online nearby rider
+   *  was offered in the current round and none could take it. Persisted on the
+   *  order row so the next sweep re-offers from a clean offered set. */
+  private void advanceRound(String orderId) {
+    jdbc.update(
+        "UPDATE orders SET dispatch_round = dispatch_round + 1, updated_at = now() " +
+        "WHERE id = CAST(:id AS uuid)",
+        new MapSqlParameterSource().addValue("id", orderId));
+  }
+
+  /** Why: after Redis data loss (or on startup), expire stale PENDING offers,
+   *  rebuild the expiry ZSet from Postgres, then re-queue READY orders without
+   *  a rider or pending offer. One-time recovery; not a periodic poll. */
+  public void recoverAfterRedisDataLoss() {
+    expireStalePendingOffers();
+    rebuildExpirySet();
+    requeueReadyOrders();
+  }
+
+  /** Why: expire PENDING offers whose TTL already lapsed (e.g. after Redis data
+   *  loss the expiry sweep stopped), freeing rider capacity. */
+  public void expireStalePendingOffers() {
+    jdbc.update(
+        "UPDATE offers SET status = 'EXPIRED' WHERE status = 'PENDING' AND expires_at <= now()",
+        new MapSqlParameterSource());
+  }
+
+  /** Why: rebuild the Redis expiry ZSet from Postgres so offers that are still
+   *  valid get swept when their TTL lapses after Redis data loss. */
+  public void rebuildExpirySet() {
+    long now = Instant.now().getEpochSecond();
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT offer_id, EXTRACT(EPOCH FROM expires_at) AS expires_at FROM offers " +
+        "WHERE status = 'PENDING' AND expires_at > now()",
+        new MapSqlParameterSource());
+    for (Map<String, Object> row : rows) {
+      // JDBC may hand back a java.util.UUID for a UUID column; normalize to a
+      // string so expiry-set rebuild works alongside plain string offer ids.
+      String offerId = String.valueOf(row.get("offer_id"));
+      long expiresAt = ((Number) row.get("expires_at")).longValue();
+      try {
+        redis.opsForZSet().add(EXPIRY_KEY, offerId, (double) expiresAt);
+      } catch (Exception e) {
+        log.warn("failed to rebuild expiry for offer {}", offerId, e);
+      }
+    }
+  }
+
+  /** Why: re-queue every READY order without a rider or a pending offer so
+   *  dispatch can run again after recovery. One-time; not a periodic poll. */
+  public void requeueReadyOrders() {
+    List<String> ids = jdbc.queryForList(
+        "SELECT o.id FROM orders o " +
+        "WHERE o.status = 'READY' AND o.rider_id IS NULL " +
+        "AND NOT EXISTS (" +
+        "  SELECT 1 FROM offers ofr WHERE ofr.order_id = o.id AND ofr.status = 'PENDING'" +
+        ")",
+        new MapSqlParameterSource(), String.class);
+    for (String id : ids) {
+      try {
+        redis.opsForStream().add(ORDERS_STREAM,
+            java.util.Map.of("orderId", id));
+      } catch (Exception e) {
+        log.warn("failed to re-queue order {}", id, e);
+      }
+    }
   }
 }

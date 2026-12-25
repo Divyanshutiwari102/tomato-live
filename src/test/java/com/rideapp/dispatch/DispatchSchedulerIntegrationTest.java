@@ -9,6 +9,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.connection.stream.PendingMessage;
+import org.springframework.data.redis.connection.stream.PendingMessages;
+import org.springframework.data.domain.Range;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -44,7 +47,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
     "eval.hooks-enabled=true",
     "offer.ttl-seconds=30",
     "dispatch.enabled=true",
-    "dispatch.drain-interval-milliseconds=200"
+    "dispatch.drain-interval-milliseconds=200",
+    "dispatch.claim-idle-seconds=1"
 })
 class DispatchSchedulerIntegrationTest {
 
@@ -70,6 +74,16 @@ class DispatchSchedulerIntegrationTest {
 
   @Autowired
   private StringRedisTemplate redis;
+
+  @Autowired
+  private DispatchScheduler scheduler;
+
+  /** Why: count of this rider's pending unexpired offers. */
+  private Integer pendingOfferCount(String riderId) {
+    return jdbc.queryForObject(
+        "SELECT count(1) FROM offers WHERE rider_id = CAST(:id AS uuid) AND status = 'PENDING' AND expires_at > now()",
+        new MapSqlParameterSource().addValue("id", riderId), Integer.class);
+  }
 
   @BeforeEach
   void resetRedis() {
@@ -129,6 +143,111 @@ class DispatchSchedulerIntegrationTest {
     assertThat(found).isTrue();
   }
 
+  @Test
+  void claimReclaimsStaleUnackedStreamEntry() throws Exception {
+    String[] actors = seedActors(1, 1, 2);
+    String riderId = actors[0], riderToken = actors[1];
+    String restaurantId = actors[2], restaurantToken = actors[3];
+    String customerToken = registerCustomer()[1];
+
+    ping(riderToken, riderId);
+
+    String orderId = placeOrder(customerToken, restaurantId, 2000);
+    succeededWebhook(orderId, 2000);
+    acceptStatus(restaurantToken, orderId, "ACCEPTED");
+    acceptStatus(restaurantToken, orderId, "READY");
+
+    // Bogus order id: offerOrder throws, so the delivered entry stays unacked.
+    redis.opsForStream().add(DispatchService.ORDERS_STREAM,
+        Map.of("orderId", "00000000-0000-0000-0000-000000000000"));
+
+    // First drain: delivers the entry (pending) but never acks it. A concurrent
+    // scheduled drain may already have delivered it — either way it sits in the
+    // PEL unacked forever (offerOrder keeps failing for the bogus id).
+    scheduler.drainOrders();
+
+    PendingMessages firstPending = redis.opsForStream().pending(
+        DispatchService.ORDERS_STREAM, DispatchService.GROUP, Range.unbounded(), 10);
+    String delivered = null;
+    for (PendingMessage msg : firstPending) {
+        delivered = msg.getIdAsString();
+        break;
+    }
+    assertThat(delivered).as("bogus entry must be delivered and unacked").isNotNull();
+
+    // Wait past the claim idle threshold (claim-idle-seconds=1).
+    Thread.sleep(3000);
+
+    // Second drain: XPENDING lists it idle, XCLAIM reclaims and redelivers.
+    scheduler.drainOrders();
+
+    // Wait for the redelivery to show up in the PEL with delivery count >= 2.
+    long deadline = System.currentTimeMillis() + 5000;
+    long deliveries = 0;
+    while (System.currentTimeMillis() < deadline) {
+        PendingMessages pending = redis.opsForStream().pending(
+            DispatchService.ORDERS_STREAM, DispatchService.GROUP, Range.unbounded(), 10);
+        for (PendingMessage msg : pending) {
+            if (delivered.equals(msg.getIdAsString())) {
+                deliveries = msg.getTotalDeliveryCount();
+            }
+        }
+        if (deliveries >= 2) {
+            break;
+        }
+        Thread.sleep(200);
+    }
+    assertThat(deliveries)
+        .as("reclaimed entry must be redelivered at least twice")
+        .isGreaterThanOrEqualTo(2);
+  }
+
+  @Test
+  void expiredOfferIsExpiredAndOrderRequeuedAfterRedisFlush() throws Exception {
+    String[] actors = seedActors(1, 1, 2);
+    String riderId = actors[0], riderToken = actors[1];
+    String restaurantId = actors[2], restaurantToken = actors[3];
+    String customerToken = registerCustomer()[1];
+
+    ping(riderToken, riderId);
+
+    String orderId = placeOrder(customerToken, restaurantId, 2000);
+    succeededWebhook(orderId, 2000);
+    acceptStatus(restaurantToken, orderId, "ACCEPTED");
+    acceptStatus(restaurantToken, orderId, "READY");
+
+    scheduler.drainOrders(); // creates offerId1
+    String offerId1 = waitForOffer(orderId, 5000);
+    assertThat(offerId1).isNotNull();
+    assertThat(pendingOfferCount(riderId)).isEqualTo(1); // the offer blocks the order
+
+    // Backdate the expiry so the offer is stale while still PENDING: it blocks
+    // the order, but no expiry sweep runs to clear it.
+    jdbc.update(
+        "UPDATE offers SET expires_at = now() - interval '1 second' WHERE offer_id = CAST(:id AS uuid)",
+        new MapSqlParameterSource().addValue("id", offerId1));
+
+    // Simulate Redis data loss: stream, group and rider location all vanish.
+    redis.execute((org.springframework.data.redis.core.RedisCallback<Void>) conn -> {
+      conn.serverCommands().flushAll();
+      return null;
+    });
+    ping(riderToken, riderId); // rider online again
+
+    // First recovery drain: NOGROUP -> expire stale offer, rebuild expiry,
+    // re-queue the READY order. Second drain processes the re-queued entry.
+    scheduler.drainOrders();
+    scheduler.drainOrders();
+
+    String offerId2 = waitForOffer(orderId, 10000);
+    assertThat(offerId2).isNotNull().isNotEqualTo(offerId1);
+
+    String oldStatus = jdbc.queryForObject(
+        "SELECT status FROM offers WHERE offer_id = CAST(:id AS uuid)",
+        new MapSqlParameterSource().addValue("id", offerId1), String.class);
+    assertThat(oldStatus).isEqualTo("EXPIRED");
+  }
+
   private String waitForOffer(String orderId, long timeoutMs) throws Exception {
     long deadline = System.currentTimeMillis() + timeoutMs;
     while (System.currentTimeMillis() < deadline) {
@@ -186,7 +305,7 @@ class DispatchSchedulerIntegrationTest {
     mockMvc.perform(post("/api/riders/" + riderId + "/location")
             .header("Authorization", "Bearer " + token)
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"latitude\":12.97,\"longitude\":77.59}"))
+            .content("{\"lat\":12.97,\"lng\":77.59}"))
         .andExpect(status().isOk());
   }
 
