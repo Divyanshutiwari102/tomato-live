@@ -16,9 +16,11 @@ Usage:
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import queue
-import statistics
+from statistics import mean, quantiles
 import sys
 import threading
 import time
@@ -26,6 +28,8 @@ import uuid
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+
+WEBHOOK_SECRET = "whsec_aiopen_r2_test"
 
 DEFAULT_BASE_URL = "http://localhost:8080"
 
@@ -71,6 +75,39 @@ class Client:
 
     def post(self, path, body, token=None, idempotency_key=None):
         return self._raw("POST", path, body=body, token=token, idempotency_key=idempotency_key)
+
+    def webhook(self, path, body, signature):
+        url = self.base_url + path
+        data = json.dumps(body).encode("utf-8")
+        headers = {"Content-Type": "application/json", "X-Signature": signature}
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                parsed = json.loads(raw) if raw else None
+            except ValueError:
+                parsed = raw.decode("utf-8", "replace") if raw else None
+            raise ApiError(path, e.code, parsed)
+
+
+def pay_order(client, order_id, amount=1500):
+    """Mark an order paid via the signed payment webhook (required before ACCEPTED)."""
+    body = {"id": "sim-pay-" + order_id, "type": "payment.succeeded",
+            "data": {"order_id": order_id, "amount": amount}}
+    raw = json.dumps(body).encode("utf-8")
+    t = str(int(time.time()))
+    sig = "t=" + t + ",v1=" + hmac.new(WEBHOOK_SECRET.encode("utf-8"),
+                                      (t + ".").encode("utf-8") + raw,
+                                      hashlib.sha256).hexdigest()
+    try:
+        status, _ = client.webhook("/api/payments/webhook", body, sig)
+        return status
+    except ApiError as e:
+        return e.status
 
 
 class Stats:
@@ -124,7 +161,7 @@ class Stats:
 def pct(values, p):
     if not values:
         return None
-    return statistics.quantiles(values, n=100, method="inclusive")[int(p) - 1]
+    return quantiles(values, n=100, method="inclusive")[int(p) - 1]
 
 
 def main():
@@ -280,6 +317,10 @@ def main():
         order_id = (body or {}).get("id")
         if not order_id:
             stats.note_error("/api/orders", -1)
+            continue
+        pay_status = pay_order(client, order_id)
+        if pay_status not in (200, 201, 204):
+            stats.note_error("/api/payments/webhook", pay_status)
             continue
         created_at = time.monotonic()
         stats.note_created(order_id, created_at)

@@ -6,3 +6,7 @@ target/
 .DS_Env
 .env
 !CLAUDE.md
+
+# Python
+__pycache__/
+*.py[cod]
