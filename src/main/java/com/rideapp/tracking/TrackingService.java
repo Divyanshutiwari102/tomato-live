@@ -284,8 +284,9 @@ public class TrackingService implements ApplicationListener<OrderStatusChangedEv
    * Why: ETA in seconds from haversine distance at an assumed constant speed.
    * Before pickup: rider -> restaurant -> drop. After pickup: rider -> drop.
    * Null when the inputs needed for the computation are not available.
+   * Public so support/delays compute the same ETA the tracking stream shows.
    */
-  private Double etaSeconds(OrderService.OrderRow order) {
+  public Double etaSeconds(OrderService.OrderRow order) {
     Point rider = riderLocation(order.riderId());
     Double dropLat = order.dropLat();
     Double dropLng = order.dropLng();

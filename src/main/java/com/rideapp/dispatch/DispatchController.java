@@ -2,6 +2,7 @@ package com.rideapp.dispatch;
 
 import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
+import com.rideapp.tracking.TrackingService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -28,9 +29,11 @@ public class DispatchController {
   public record OffersResponse(List<OfferSummary> offers) {}
 
   private final DispatchService dispatch;
+  private final TrackingService tracking;
 
-  public DispatchController(DispatchService dispatch) {
+  public DispatchController(DispatchService dispatch, TrackingService tracking) {
     this.dispatch = dispatch;
+    this.tracking = tracking;
   }
 
   @GetMapping("/{id}/offers")
@@ -52,6 +55,8 @@ public class DispatchController {
     requireUuid(id, "rider_id");
     requireUuid(offerId, "offer_id");
     String orderId = dispatch.acceptOffer(offerId, id);
+    // Tell tracking subscribers about the new rider: latest position and ETA once the rider is assigned.
+    tracking.onRiderPing(id);
     return ResponseEntity.ok().header("X-Order-Id", orderId).build();
   }
 

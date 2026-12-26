@@ -119,6 +119,31 @@ public class OrderService {
     }
   }
 
+  /** Why: the customer's latest non-terminal order; used when support/ask omits the order id. */
+  public OrderRow findLatestActiveOrder(String customerId) {
+    requireUuid(customerId, "customer_id");
+    try {
+      return jdbc.queryForObject(
+          "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
+          "idempotency_body_hash, drop_lat, drop_lng, created_at, updated_at " +
+          "FROM orders WHERE customer_id = CAST(:id AS uuid) AND status NOT IN ('DELIVERED', 'CANCELLED') " +
+          "ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+          new MapSqlParameterSource().addValue("id", customerId), MAPPER);
+    } catch (EmptyResultDataAccessException e) {
+      throw new WebException(ErrorCode.RESOURCE_NOT_FOUND, "no active order for this customer");
+    }
+  }
+
+  /** Why: every non-terminal order, latest first; used by the admin delays view. */
+  public List<OrderRow> activeOrders() {
+    return jdbc.query(
+        "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +
+        "idempotency_body_hash, drop_lat, drop_lng, created_at, updated_at " +
+        "FROM orders WHERE status NOT IN ('DELIVERED', 'CANCELLED') " +
+        "ORDER BY updated_at DESC, created_at DESC",
+        new MapSqlParameterSource(), MAPPER);
+  }
+
   private OrderRow findByCustomerKey(String customerId, String idempotencyKey) {
     return jdbc.queryForObject(
         "SELECT id, customer_id, restaurant_id, rider_id, status, total, paid, " +

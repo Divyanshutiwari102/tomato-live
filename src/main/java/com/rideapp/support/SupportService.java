@@ -4,7 +4,7 @@ import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
 import com.rideapp.order.OrderService;
 import com.rideapp.rider.RiderLocationService;
-import com.fasterxml.jackson.databind.JsonNode;
+import com.rideapp.tracking.TrackingService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,7 +14,10 @@ import org.springframework.data.geo.Point;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -32,21 +35,25 @@ public class SupportService {
 
   private final OrderService orderService;
   private final RiderLocationService locationService;
+  private final TrackingService tracking;
   private final ObjectMapper objectMapper;
   // null when no LLM key is configured -> template mode.
   private final LlmClient llm;
 
   public SupportService(OrderService orderService, RiderLocationService locationService,
+                        TrackingService tracking,
                         ObjectMapper objectMapper,
                         @Autowired(required = false) LlmClient llm,
                         @Value("${llm.api-key:}") String apiKey) {
     this.orderService = orderService;
     this.locationService = locationService;
+    this.tracking = tracking;
     this.objectMapper = objectMapper;
     this.llm = (apiKey == null || apiKey.isBlank()) ? null : llm;
   }
 
-  /** Why: answer one support question; ownership is enforced and answers are grounded in real order data. */
+  /** Why: answer one support question; ownership is enforced and answers are grounded in real order data.
+   * When order_id is omitted, a customer is answered about their latest active order. */
   public String ask(String userId, String role, String question, String orderId) {
     OrderService.OrderRow order = null;
     if (orderId != null && !orderId.isBlank()) {
@@ -59,11 +66,16 @@ public class SupportService {
         throw new WebException(ErrorCode.FORBIDDEN,
             "you are not a participant of this order");
       }
+    } else if ("CUSTOMER".equals(role)) {
+      // No order named: answer about the customer's latest active order.
+      order = orderService.findLatestActiveOrder(userId); // 404 if none
+    } else {
+      throw new WebException(ErrorCode.MISSING_PARAMETER, "order_id is required");
     }
 
     Map<String, Object> riderPosition = null;
     boolean riderOnline = false;
-    if (order != null && order.riderId() != null) {
+    if (order.riderId() != null) {
       Point position = locationService.position(order.riderId());
       if (position != null) {
         riderPosition = Map.of("lat", position.getY(), "lng", position.getX());
@@ -71,94 +83,51 @@ public class SupportService {
       riderOnline = locationService.isOnline(order.riderId());
     }
 
+    Double eta = tracking.etaSeconds(order);
+
     String answer;
     if (llm == null) {
-      answer = templateAnswer(question, order, riderPosition, riderOnline);
+      answer = templateAnswer(question, order, riderPosition, riderOnline, eta);
     } else {
       answer = llmAnswer(question, order, riderPosition, riderOnline);
       if (answer == null || answer.isBlank()) {
-        answer = templateAnswer(question, order, riderPosition, riderOnline);
+        answer = templateAnswer(question, order, riderPosition, riderOnline, eta);
       }
     }
 
-    if ("ADMIN".equals(role) && order != null) {
+    if (isLateQuestion(question) && order != null) {
       String delay = delayReason(order, riderOnline);
       if (delay != null) {
-        answer = answer + "\nDelay reason for ops: " + delay;
+        answer = answer + "\nDelay reason" + ("ADMIN".equals(role) ? " for ops" : "") + ": " + delay;
       }
     }
     return answer;
   }
 
-  /** Why: LLM-driven answer with a two-turn tool loop; any failure falls back to the template. */
+  /** Why: LLM-driven answer built on native function calling; any failure falls back to the template. */
   private String llmAnswer(String question, OrderService.OrderRow order,
                            Map<String, Object> riderPosition, boolean riderOnline) {
     Map<String, Object> snapshot = snapshot(order, riderPosition, riderOnline);
     String system = """
         You are a support agent for a food delivery app. Answer using ONLY the
         tool results -- never invent a status, rider location, or ETA.
-        Tools:
-        - get_order(order_id): returns {id,status,customer_id,restaurant_id,rider_id,total,drop_lat,drop_lng}
-        - get_rider_position(rider_id): returns {lat,lng} or null if unknown
-        Preloaded snapshot: %s
-        Reply with exactly one JSON object: {"tool":"get_order","args":{"order_id":"..."}}
-        or {"tool":"get_rider_position","args":{"rider_id":"..."}}
-        or {"answer":"<short plain-text answer>"}.""".formatted(objectMapper.valueToTree(snapshot));
+        Call the native tools (get_order / get_rider_position) when you need
+        real data. Preloaded order snapshot: %s
+        When you have enough information, reply with a short plain-text answer.""".formatted(objectMapper.valueToTree(snapshot));
 
-    String user = "QUESTION: " + question;
-    for (int round = 0; round < 3; round++) {
-      String reply;
-      try {
-        reply = llm.chat(system, user);
-      } catch (Exception e) {
-        log.warn("LLM chat failed, using template answer", e);
-        return null;
-      }
-      JsonNode node = safeParse(reply, objectMapper);
-      String tool = node == null ? null : node.path("tool").asText(null);
-      if (tool == null) {
-        String answer = node == null ? null : node.path("answer").asText(null);
-        return (answer == null || answer.isBlank()) ? null : answer;
-      }
-      JsonNode result = executeTool(tool, node.path("args"), order);
-      user = "TOOL RESULT: " + result.toPrettyString()
-          + "\n\nReply now with {\"answer\":\"...\"} only.";
-    }
-    return null; // give up after the tool loop -> caller uses the template
-  }
-
-  /** Why: execute one tool call against real DB/Redis data and return the result as JSON. */
-  private JsonNode executeTool(String tool, JsonNode args, OrderService.OrderRow order) {
+    String user = "QUESTION: " + question
+        + (order == null ? "" : "\nORDER_ID: " + order.id());
     try {
-      switch (tool) {
-        case "get_order":
-          return objectMapper.valueToTree(snapshot(order, null, false));
-        case "get_rider_position": {
-          String riderId = args == null ? null : args.path("rider_id").asText(null);
-          if (riderId == null || riderId.isBlank()) {
-            riderId = order == null ? null : order.riderId();
-          }
-          Point position = riderId == null ? null : locationService.position(riderId);
-          if (position == null) {
-            return objectMapper.createObjectNode().put("rider_id", riderId).putNull("position");
-          }
-          return objectMapper.createObjectNode()
-              .put("rider_id", riderId)
-              .put("lat", position.getY())
-              .put("lng", position.getX());
-        }
-        default:
-          return objectMapper.createObjectNode().put("error", "unknown tool: " + tool);
-      }
+      return llm.chat(system, user);
     } catch (Exception e) {
-      log.warn("tool execution failed: {}", tool, e);
-      return objectMapper.createObjectNode().put("error", "tool execution failed: " + tool);
+      log.warn("LLM chat failed, using template answer", e);
+      return null;
     }
   }
 
   /** Why: deterministic, LLM-free answer built from the real order snapshot. */
   static String templateAnswer(String question, OrderService.OrderRow order,
-                               Map<String, Object> riderPosition, boolean riderOnline) {
+                               Map<String, Object> riderPosition, boolean riderOnline, Double etaSeconds) {
     if (order == null) {
       return "I can look up an order by order_id. Share the order id and I will tell you its status and the rider's last known location.";
     }
@@ -173,11 +142,19 @@ public class SupportService {
         out.append(" but appears offline");
       }
     }
+    if (etaSeconds != null) {
+      out.append(" ETA about ").append(Math.round(etaSeconds)).append(" seconds.");
+    }
     switch (order.status()) {
       case "DELIVERED" -> out.append(" It has been delivered.");
       case "CANCELLED" -> out.append(" It was cancelled.");
     }
     return out.toString();
+  }
+
+  /** Why: true when the question asks why the order is late -- answered from real data instead of the LLM. */
+  private static boolean isLateQuestion(String question) {
+    return question != null && question.toLowerCase(Locale.ROOT).contains("late");
   }
 
   /** Why: classifies why an order is late from real data (admin/ops only); null when there is no clear delay. */
@@ -224,12 +201,26 @@ public class SupportService {
     return out;
   }
 
-  @SuppressWarnings("unchecked")
-  private static JsonNode safeParse(String reply, ObjectMapper mapper) {
-    try {
-      return mapper.readTree(reply);
-    } catch (Exception e) {
-      return null;
+  /** Why: active orders with a delay reason, for the admin ops view. */
+  public List<Delay> delays() {
+    List<Delay> out = new ArrayList<>();
+    for (OrderService.OrderRow order : orderService.activeOrders()) {
+      String riderId = order.riderId();
+      Point position = riderId == null ? null : locationService.position(riderId);
+      boolean riderOnline = riderId != null && locationService.isOnline(riderId);
+      String delay = delayReason(order, riderOnline);
+      if (delay == null) {
+        continue; // no clear delay from real data
+      }
+      Double eta = tracking.etaSeconds(order);
+      out.add(new Delay(order.id(), order.status(), riderId, delay, eta,
+          position == null ? null : position.getY(),
+          position == null ? null : position.getX()));
     }
+    return out;
   }
+
+  public record Delay(String order_id, String status, String rider_id, String delay_reason,
+                      Double eta_seconds, Double rider_lat, Double rider_lng) {}
+
 }

@@ -4,6 +4,7 @@ import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
 import com.rideapp.order.OrderService;
 import com.rideapp.rider.RiderLocationService;
+import com.rideapp.tracking.TrackingService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.geo.Point;
@@ -40,12 +41,11 @@ class SupportServiceUnitTest {
     RiderLocationService locations = mock(RiderLocationService.class);
     when(locations.position("rider1")).thenReturn(new Point(77.6, 12.98));
     when(locations.isOnline("rider1")).thenReturn(true);
-    // Round 1 asks for the rider position; round 2 gives the final answer.
-    LlmClient llm = (system, user) -> user.contains("TOOL RESULT")
-        ? "{\"answer\":\"The rider is heading your way.\"}"
-        : "{\"tool\":\"get_rider_position\",\"args\":{\"rider_id\":\"rider1\"}}";
+    // The client drives native function calling; here the fake just answers.
+    LlmClient llm = (system, user) -> "The rider is heading your way.";
 
-    SupportService service = new SupportService(orders, locations, new ObjectMapper(), llm, "key");
+    SupportService service = new SupportService(orders, locations, mock(TrackingService.class),
+        new ObjectMapper(), llm, "key");
     String answer = service.ask("cust1", "CUSTOMER", "where is my order?", "o1");
 
     assertThat(answer).isEqualTo("The rider is heading your way.");
@@ -61,7 +61,8 @@ class SupportServiceUnitTest {
     when(locations.isOnline("rider1")).thenReturn(true);
 
     // No API key -> deterministic template, no model call at all.
-    SupportService service = new SupportService(orders, locations, new ObjectMapper(), null, "");
+    SupportService service = new SupportService(orders, locations, mock(TrackingService.class),
+        new ObjectMapper(), null, "");
     String answer = service.ask("cust1", "CUSTOMER", "where is my order?", "o1");
 
     assertThat(answer).contains("Order o1 is ready.")
@@ -73,7 +74,7 @@ class SupportServiceUnitTest {
     OrderService orders = mock(OrderService.class);
     when(orders.findById("o1")).thenReturn(order("o1", "cust1", null, "PLACED", NOW));
     SupportService service = new SupportService(orders, mock(RiderLocationService.class),
-        new ObjectMapper(), null, "");
+        mock(TrackingService.class), new ObjectMapper(), null, "");
     String answer = service.ask("cust1", "CUSTOMER", "status?", "o1");
 
     assertThat(answer).contains("Order o1 is placed.");
@@ -85,7 +86,7 @@ class SupportServiceUnitTest {
     OrderService orders = mock(OrderService.class);
     when(orders.findById("o1")).thenReturn(order("o1", "cust1", null, "READY", NOW));
     SupportService service = new SupportService(orders, mock(RiderLocationService.class),
-        new ObjectMapper(), null, "");
+        mock(TrackingService.class), new ObjectMapper(), null, "");
 
     assertThatThrownBy(() -> service.ask("cust2", "CUSTOMER", "q", "o1"))
         .isInstanceOf(WebException.class)
@@ -97,7 +98,7 @@ class SupportServiceUnitTest {
     OrderService orders = mock(OrderService.class);
     when(orders.findById("o1")).thenReturn(order("o1", "cust1", null, "READY", NOW));
     SupportService service = new SupportService(orders, mock(RiderLocationService.class),
-        new ObjectMapper(), null, "");
+        mock(TrackingService.class), new ObjectMapper(), null, "");
 
     String answer = service.ask("someone-else", "ADMIN", "status?", "o1");
     assertThat(answer).contains("Order o1 is ready.");
@@ -138,7 +139,7 @@ class SupportServiceUnitTest {
 
   @Test
   void templateAnswerWithNoOrder() {
-    assertThat(SupportService.templateAnswer("help", null, null, false))
+    assertThat(SupportService.templateAnswer("help", null, null, false, null))
         .contains("order_id");
   }
 }

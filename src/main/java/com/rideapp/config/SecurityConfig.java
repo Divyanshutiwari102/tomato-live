@@ -10,11 +10,15 @@ import org.springframework.security.config.annotation.method.configuration.Enabl
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.userdetails.UserDetailsService;
+import jakarta.servlet.DispatcherType;
+import org.springframework.security.web.util.matcher.DispatcherTypeRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatchers;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.provisioning.InMemoryUserDetailsManager;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
 
 /**
  * M1 security: stateless JWT auth. Auth/register/login/eval and docs are public;
@@ -40,6 +44,21 @@ public class SecurityConfig {
             .requestMatchers("/api/eval/actors",
                 "/health", "/error", "/docs**", "/v3/api-docs/**", "/swagger-ui/**")
             .permitAll()
+            // SSE streams are delivered and terminated on async/error servlet
+            // dispatches. Permit those dispatcher types (on /api/orders/** only)
+            // so an authenticated SSE stream doesn't throw AccessDenied when it
+            // is closed or fails.
+            .requestMatchers(RequestMatchers.allOf(
+                    new DispatcherTypeRequestMatcher(DispatcherType.ASYNC),
+                    new AntPathRequestMatcher("/api/orders/**")))
+            .permitAll()
+            .requestMatchers(RequestMatchers.allOf(
+                    new DispatcherTypeRequestMatcher(DispatcherType.ERROR),
+                    new AntPathRequestMatcher("/api/orders/**")))
+            .permitAll()
+            // The filter must run on async/error dispatches too, otherwise the
+            // permit rules above never apply to stream close/failure paths.
+            .shouldFilterAllDispatcherTypes(true)
             .anyRequest().authenticated())
         .exceptionHandling(eh -> eh
             .authenticationEntryPoint(entryPoint)
