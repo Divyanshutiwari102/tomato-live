@@ -157,49 +157,27 @@ class DispatchSchedulerIntegrationTest {
     acceptStatus(restaurantToken, orderId, "ACCEPTED");
     acceptStatus(restaurantToken, orderId, "READY");
 
-    // Bogus order id: offerOrder throws, so the delivered entry stays unacked.
+    // Bogus order id: no such order exists, so offerOrder throws
+    // RESOURCE_NOT_FOUND. The drain must acknowledge and drop the entry so it
+    // cannot sit unacked and be redelivered as a poison message.
     redis.opsForStream().add(DispatchService.ORDERS_STREAM,
         Map.of("orderId", "00000000-0000-0000-0000-000000000000"));
 
-    // First drain: delivers the entry (pending) but never acks it. A concurrent
-    // scheduled drain may already have delivered it — either way it sits in the
-    // PEL unacked forever (offerOrder keeps failing for the bogus id).
     scheduler.drainOrders();
 
-    PendingMessages firstPending = redis.opsForStream().pending(
+    // The entry was acked and dropped: nothing remains in the pending list.
+    PendingMessages afterFirst = redis.opsForStream().pending(
         DispatchService.ORDERS_STREAM, DispatchService.GROUP, Range.unbounded(), 10);
-    String delivered = null;
-    for (PendingMessage msg : firstPending) {
-        delivered = msg.getIdAsString();
-        break;
-    }
-    assertThat(delivered).as("bogus entry must be delivered and unacked").isNotNull();
+    assertThat(afterFirst).as("bogus entry must be acked and dropped, not left unacked")
+        .isEmpty();
 
-    // Wait past the claim idle threshold (claim-idle-seconds=1).
-    Thread.sleep(3000);
-
-    // Second drain: XPENDING lists it idle, XCLAIM reclaims and redelivers.
+    // Wait past the claim idle threshold (claim-idle-seconds=1): since nothing is
+    // unacked, there is nothing to reclaim and no redelivery ever happens.
+    Thread.sleep(3500);
     scheduler.drainOrders();
-
-    // Wait for the redelivery to show up in the PEL with delivery count >= 2.
-    long deadline = System.currentTimeMillis() + 5000;
-    long deliveries = 0;
-    while (System.currentTimeMillis() < deadline) {
-        PendingMessages pending = redis.opsForStream().pending(
-            DispatchService.ORDERS_STREAM, DispatchService.GROUP, Range.unbounded(), 10);
-        for (PendingMessage msg : pending) {
-            if (delivered.equals(msg.getIdAsString())) {
-                deliveries = msg.getTotalDeliveryCount();
-            }
-        }
-        if (deliveries >= 2) {
-            break;
-        }
-        Thread.sleep(200);
-    }
-    assertThat(deliveries)
-        .as("reclaimed entry must be redelivered at least twice")
-        .isGreaterThanOrEqualTo(2);
+    PendingMessages afterSecond = redis.opsForStream().pending(
+        DispatchService.ORDERS_STREAM, DispatchService.GROUP, Range.unbounded(), 10);
+    assertThat(afterSecond).isEmpty();
   }
 
   @Test

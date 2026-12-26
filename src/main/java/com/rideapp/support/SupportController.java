@@ -45,7 +45,9 @@ public class SupportController {
     if (!"ADMIN".equals(role)) {
       throw new WebException(ErrorCode.FORBIDDEN, "only admins can list delayed orders");
     }
-    return ResponseEntity.ok(new DelaysResponse(support.delays()));
+    return ResponseEntity.ok(new DelaysResponse(support.delays().stream()
+        .map(d -> new Delay(d.order_id(), d.status(), d.rider_id(), d.delay_reason(),
+            d.eta_seconds(), d.rider_lat(), d.rider_lng())).toList()));
   }
 
   public record Delay(String order_id, String status, String rider_id, String delay_reason,

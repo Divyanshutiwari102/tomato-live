@@ -118,7 +118,7 @@ public class SupportService {
     String user = "QUESTION: " + question
         + (order == null ? "" : "\nORDER_ID: " + order.id());
     try {
-      return llm.chat(system, user);
+      return llm.chat(system, user, order.id());
     } catch (Exception e) {
       log.warn("LLM chat failed, using template answer", e);
       return null;

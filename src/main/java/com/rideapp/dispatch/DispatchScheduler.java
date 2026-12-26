@@ -1,5 +1,7 @@
 package com.rideapp.dispatch;
 
+import com.rideapp.common.ErrorCode;
+import com.rideapp.common.WebException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Range;
@@ -112,6 +114,16 @@ public class DispatchScheduler {
         // Ack only after success. A failure leaves the entry unacked so it is
         // redelivered (or reclaimed by the next XAUTOCLAIM sweep).
         acknowledge(id);
+      } catch (WebException e) {
+        if (e.code() == ErrorCode.RESOURCE_NOT_FOUND) {
+          // The order no longer exists (never created or already deleted). Ack
+          // and drop the entry instead of leaving it unacked, where it would be
+          // redelivered (and reclaimed) forever as a poison message.
+          log.warn("dropping stream entry {} for unknown order {}", id, orderId);
+          acknowledge(id);
+        } else {
+          log.warn("offer failed for {}, left unacked for redelivery", orderId, e);
+        }
       } catch (Exception e) {
         log.warn("offer failed for {}, left unacked for redelivery", orderId, e);
       }

@@ -1,63 +1,197 @@
 # ride-app — Tomato Live (order dispatch + live tracking backend)
 
-One-deployable Spring Boot monolith (Java 21) that dispatches food-delivery
-orders to the nearest free rider and streams live tracking with ETA.
+One-deployable Spring Boot monolith (Java 21) that takes food-delivery orders,
+dispatches them to the nearest available rider, streams live tracking with ETA,
+and answers support questions from real order data. Modular monolith, packages
+by feature: `com.rideapp.{common, auth, order, rider, dispatch, tracking,
+payment, support, eval}`.
 
 ## Requirements
 
-- Java 21 (Temurin)
-- Maven 3.9.9
+- Java 21 (Temurin), Maven 3.9.9
 - Docker + Docker Compose (Postgres 15, Redis 7)
 
 ## Stack
 
-| Layer | Choice |
-|---|---|
-| Runtime | Java 21 |
-| Framework | Spring Boot 3.5.16 |
-| DB | PostgreSQL 15 (Flyway migrations) |
-| Cache / queue | Redis 7 (GEO + Streams) |
-| Security | Spring Security + JWT (M1 deferred) |
-| Docs | springdoc-openapi at `/docs` |
-| Build | Maven |
+| Layer | Choice | Version |
+|---|---|---|
+| Runtime | Java (Temurin) | 21 |
+| Framework | Spring Boot | 3.5.16 |
+| Build | Maven | 3.9.9 |
+| Database (source of truth) | PostgreSQL | 15 (Flyway migrations) |
+| Cache / queue | Redis | 7 (GEO + Streams) |
+| Security | Spring Security + JWT | jjwt 0.12.7 |
+| API docs | springdoc-openapi | UI at `/docs` |
+| Validation | spring-boot-starter-validation | Jakarta Bean Validation 3 |
 
 ## Run locally
 
+```bash
+mvn -q verify                                    # build + unit tests
+docker compose up -d --build                     # postgres + redis + app
+curl -i http://localhost:8081/health           # 200 (compose maps 8081 -> 8080)
+curl -i http://localhost:8081/docs             # springdoc UI
 ```
-mvn -q verify
-docker compose up -d --build
-curl -i http://localhost:8080/health      # 200
-curl -i http://localhost:8080/docs         # springdoc UI
-```
 
-## API contract (skeleton phase)
+## Configuration
 
-Endpoints named in the brief exist as `501 NOT_IMPLEMENTED` skeletons so
-`/docs` stays truthful; features are implemented in the next phase.
-
-| Method | Path | Feature |
+| Env var | Default | Meaning |
 |---|---|---|
-| POST | `/api/orders` | order (Idempotency-Key header) |
-| POST | `/api/orders/{id}/status` | order |
-| POST | `/api/riders/{id}/location` | rider (Redis GEO) |
-| POST | `/api/riders/{id}/offers/{offerId}/accept` | dispatch |
-| GET | `/api/orders/{id}` | order |
-| GET | `/api/orders/{id}/track` | tracking (SSE) |
-| POST | `/api/payments/webhook` | payment (signed webhook) |
-| POST | `/api/eval/actors` | eval test hook (env-flagged) |
-| GET | `/api/riders/{id}/offers` | dispatch test hook |
-| GET | `/health` | health |
-| GET | `/docs` | OpenAPI UI |
+| `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | — | PostgreSQL connection |
+| `REDIS_HOST`, `REDIS_PORT` | localhost, 6379 | Redis connection |
+| `JWT_SECRET` | dev-insecure-secret-change-me-in-production | JWT signing secret |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | — | Bootstrap admin credentials |
+| `EVAL_HOOKS_ENABLED` | false | `POST /api/eval/actors` test hook (on in docker compose) |
+| `dispatch.enabled` | true | Offer scheduler + Redis stream consumer |
+| `dispatch.radius-km` | 5 | Nearest-rider search radius (km) |
+| `offer.ttl-seconds` | 30 | Offer accept window |
+| `dispatch.claim-idle-seconds` | 30 | Unacked stream entry reclaim idle time |
+| `dispatch.drain-interval-milliseconds` | 500 | Stream drain sweep |
+| `dispatch.retry-sweep-interval-seconds` | 10 | Deferred order re-sweep |
+| `llm.api-key` | (unset) | Gemini key; unset ⇒ template-only support answers |
+| `llm.model` | gemini-3.5-flash-lite | |
+| `llm.base-url` | https://generativelanguage.googleapis.com/v1beta | |
+| `rate.limit.enabled` | true | Redis fixed-window rate limiter |
+| `rate.limit.requests-per-window` | 60 | Requests per window per path + client IP |
+| `rate.limit.window-seconds` | 60 | Window length |
+| `rate.limit.paths` | /api/auth/register,/api/auth/login,/api/support/ask | Rate-limited paths |
 
-Error envelope: `{"timestamp","status":{"code","message","traceId"}}` + `X-Trace-Id`.
+## Roles
+
+Four JWT roles: **customer, restaurant, rider, admin**. `app_users.role` is
+CHECK-constrained to those four. Register/login issue JWTs; `/api/auth/me`
+returns the caller; `/api/auth/admin/me` is admin-only.
+
+## API contract
+
+All errors return the standard envelope with an echoed `X-Trace-Id`:
+
+```json
+{
+  "timestamp": "2026-12-26T12:00:00Z",
+  "status": 400,
+  "error": { "code": "VALIDATION_FAILED", "message": "...", "traceId": "..." }
+}
+```
+
+### Auth
+
+```
+curl -i -X POST localhost:8081/api/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"c@example.com","password":"pass123","role":"customer"}'
+curl -i -X POST localhost:8081/api/auth/login \
+  -d '{"email":"c@example.com","password":"pass123","role":"customer"}'
+```
+
+The login/register responses include a bearer `token`; pass it as
+`Authorization: Bearer <token>`. Rate limited (see `rate.limit.*` above).
+
+### Orders (customer creates; restaurant transitions status)
+
+```
+curl -i -X POST localhost:8081/api/orders \
+  -H 'Authorization: Bearer <cust-token>' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: <unique-key>' \
+  -d '{"restaurant_id":"...","drop_lat":12.97,"drop_lng":77.59,"items":[{"price":1500,"qty":1}]}'
+
+curl -i -X POST localhost:8081/api/orders/<id>/status \
+  -H 'Authorization: Bearer <rest-token>' \
+  -H 'Content-Type: application/json' -d '{"status":"ACCEPTED"}'   # or READY
+curl -i localhost:8081/api/orders/<id>                             # view
+curl -i -X POST localhost:8081/api/orders/<id>/status \
+  -H 'Authorization: Bearer <rider-token>' -d '{"status":"PICKED_UP"}'   # or DELIVERED
+```
+
+Lifecycle: `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, terminal
+`CANCELLED`. Transitions are role- and state-gated.
+
+### Dispatch (offers, runs off the request threads)
+
+```
+curl -i localhost:8081/api/riders/<rider-id>/offers   # pending offers (rider only)
+curl -i -X POST localhost:8081/api/riders/<id>/offers/<offerId>/accept \
+  -H 'Authorization: Bearer <rider-token>'
+```
+
+When an order reaches READY the scheduler offers it to the nearest online
+rider with spare capacity (Redis GEO radius search). The rider has 30s to
+accept; a late accept returns 409.
+
+### Tracking (SSE)
+
+```
+curl -N localhost:8081/api/orders/<id>/track   # SSE: status, rider position, ETA
+```
+
+Riders write location via `POST /api/riders/{id}/location` (Redis GEO only,
+no Postgres write per ping); silent longer than 60s → offline. ETA is a
+haversine estimate updated as the rider moves.
+
+### Payments
+
+```
+curl -i -X POST localhost:8081/api/payments/webhook \
+  -H 'X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")}' \
+  -d '{"id":"...","type":"payment.succeeded","data":{"order_id":"...","amount":...}}'
+```
+
+Webhook secret: `whsec_aiopen_r2_test`. Signature verified; duplicate webhook
+ids are rejected (replay protection).
+
+### AI support (M7)
+
+```
+curl -i -X POST localhost:8081/api/support/ask \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"where is my order?","order_id":"..."}'
+```
+
+`/api/support/ask` answers from real order data via LLM tool calls
+(`get_order` / `get_rider_position`); without an LLM key it uses a
+deterministic template. `GET /api/support/delays` (admin) lists active orders
+with a delay reason (`stalled_before_pickup`, `stalled_en_route`,
+`rider_offline`, `unassigned`) for ops.
+
+### Test hook
+
+```
+curl -i -X POST localhost:8081/api/eval/actors \
+  -d '{"riders":100,"restaurants":5,"customers":10,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}'
+```
+
+Returns actors with ids and signed JWTs. Requires `EVAL_HOOKS_ENABLED=true`
+(on by default in `docker compose`).
+
+## Design highlights (see ARCHITECTURE.md)
+
+- **No double assignment:** order assignment is one conditional PostgreSQL
+  `UPDATE ... SET rider_id=? WHERE id=? AND status='READY' AND rider_id IS NULL`
+  under the row lock — no Java locks.
+- **Rider capacity:** conditional `UPDATE riders SET reserved_orders...` guarded
+  by capacity, backstopped by a `CHECK` constraint; several active orders per
+  rider are allowed (no one-active-order unique index, per brief).
+- **Dispatch never runs inside an HTTP request:** HTTP records intent; the
+  scheduler and Redis Streams consumer (off-request threads) drive offers.
+- **Entries for orders that no longer exist are acknowledged and dropped**, so
+  a deleted order can't leave a poison message that is redelivered forever.
+- **Idle app does not poll Postgres:** schedulers act only when Redis/the DB
+  signals pending work; `/health` never touches Postgres.
+- **Rate limiting:** Redis fixed-window counters on register/login/support/ask;
+  `429` in the standard error envelope; fail-open if Redis is down.
+
+## Known limits / what is not claimed
+
+- The `POST /api/test/reset` and `POST /api/test/seed` hooks from the brief's
+  skeleton phase were removed; they are not part of this implementation.
+- Order cancellation after pickup is handled through support, not a standalone
+  cancel endpoint.
+- The LLM client degrades to a template when `llm.api-key` is unset.
 
 ## Submission rules
 
 - Public repo contains `README.md` and `ARCHITECTURE.md`.
-- Live link works without the author and stays up until **31 Jan 2027**.
-
-## Next
-
-Implement the brief features: JWT auth (4 roles), the order state machine,
-Redis GEO / dispatch with offers + 30s TTL, SSE tracking with ETA, signed
-payment webhook with replay protection, and AI-supported `/api/support/ask`.
+- The deployed live link must work without the author and stay up until
+  **31 Jan 2027**.

@@ -3,6 +3,7 @@ package com.rideapp.config;
 import com.rideapp.auth.JwtAccessDeniedHandler;
 import com.rideapp.auth.JwtAuthEntryPoint;
 import com.rideapp.auth.JwtAuthenticationFilter;
+import com.rideapp.common.RateLimitingFilter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -32,6 +33,7 @@ public class SecurityConfig {
   @Bean
   public SecurityFilterChain filterChain(HttpSecurity http,
                                          JwtAuthenticationFilter jwtFilter,
+                                         RateLimitingFilter rateLimitingFilter,
                                          JwtAuthEntryPoint entryPoint,
                                          JwtAccessDeniedHandler accessDeniedHandler)
       throws Exception {
@@ -63,7 +65,10 @@ public class SecurityConfig {
         .exceptionHandling(eh -> eh
             .authenticationEntryPoint(entryPoint)
             .accessDeniedHandler(accessDeniedHandler))
-        .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+        .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
+        // Rate limiting runs before authentication so register/login/support/ask
+        // are protected even for unauthenticated callers.
+        .addFilterBefore(rateLimitingFilter, UsernamePasswordAuthenticationFilter.class);
     return http.build();
   }
 

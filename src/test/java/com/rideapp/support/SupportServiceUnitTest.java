@@ -42,7 +42,7 @@ class SupportServiceUnitTest {
     when(locations.position("rider1")).thenReturn(new Point(77.6, 12.98));
     when(locations.isOnline("rider1")).thenReturn(true);
     // The client drives native function calling; here the fake just answers.
-    LlmClient llm = (system, user) -> "The rider is heading your way.";
+    LlmClient llm = (system, user, orderId) -> "The rider is heading your way.";
 
     SupportService service = new SupportService(orders, locations, mock(TrackingService.class),
         new ObjectMapper(), llm, "key");
