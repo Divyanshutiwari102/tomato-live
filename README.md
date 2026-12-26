@@ -170,9 +170,11 @@ Returns actors with ids and signed JWTs. Requires `EVAL_HOOKS_ENABLED=true`
 - **No double assignment:** order assignment is one conditional PostgreSQL
   `UPDATE ... SET rider_id=? WHERE id=? AND status='READY' AND rider_id IS NULL`
   under the row lock — no Java locks.
-- **Rider capacity:** conditional `UPDATE riders SET reserved_orders...` guarded
-  by capacity, backstopped by a `CHECK` constraint; several active orders per
-  rider are allowed (no one-active-order unique index, per brief).
+- **Rider capacity:** no counter columns (dropped in Flyway V5). Capacity is
+  counted on demand under `SELECT ... FOR UPDATE` on the rider row: pending
+  unexpired offers plus orders in `READY`/`PICKED_UP` must be `< capacity`;
+  several active orders per rider are allowed (no one-active-order unique
+  index, per brief).
 - **Dispatch never runs inside an HTTP request:** HTTP records intent; the
   scheduler and Redis Streams consumer (off-request threads) drive offers.
 - **Entries for orders that no longer exist are acknowledged and dropped**, so

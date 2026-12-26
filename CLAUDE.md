@@ -36,11 +36,11 @@ assumption is listed explicitly in DESIGN.md §6.
 Repository is a **one-deployable modular monolith, packages by feature**:
 `com.rideapp.{common, auth, order, rider, dispatch, tracking, payment, support, eval}`.
 
-> **Phase note:** M1 auth (JWT) and the eval hook are implemented in this
-> commit. Remaining brief features (order lifecycle, dispatch, tracking,
-> payment webhook, AI support) are deliberately not implemented yet; their
-> endpoints exist as 501 NOT_IMPLEMENTED skeletons so `/docs` stays truthful.
-> Only `/health`, `/docs`, auth, and eval are fully implemented.
+> **Phase note:** all brief features are implemented: M1 auth (JWT), M2 order
+> lifecycle, M3 rider locations (Redis GEO), M4 dispatch (offers), M5 live
+> tracking (SSE + ETA), M6 payment webhook, M7 AI support. Only `/health` and
+> `/docs` are public; every other endpoint needs a JWT. The springdoc UI at
+> `/docs` stays truthful — there are no 501 skeleton stubs.
 
 ---
 
@@ -60,7 +60,8 @@ Four brief roles (JWT auth, M1): **customer, restaurant, rider, admin**.
 |---|---|---|---|
 | PLACED | ACCEPTED | restaurant accepts, only after payment succeeds (M6) | restaurant |
 | ACCEPTED | READY | food ready | restaurant |
-| READY | ACCEPTED | dispatcher offers → rider accepts within 30s | dispatcher / rider |
+| READY | READY | dispatcher offers → rider accepts within 30s TTL; sets rider_id only,
+status stays READY | dispatcher / rider |
 | ACCEPTED | PICKED_UP | rider marks pickup | rider |
 | PICKED_UP | DELIVERED | rider marks drop-off | rider |
 | PLACED / ACCEPTED / READY | CANCELLED | customer cancels (cancellation rules) | customer |
@@ -79,22 +80,25 @@ once `PICKED_UP`/terminal, cancellation goes through support.
    UPDATE:
 
    ```sql
-   UPDATE orders SET rider_id=?, status='ACCEPTED'
+   UPDATE orders SET rider_id=?
    WHERE id=? AND status='READY' AND rider_id IS NULL
    ```
 
-   The DB row lock + `WHERE` clause serializes concurrent accepts. No
-   `synchronized`, no `ReentrantLock`, no `ConcurrentHashMap` in Java for this.
+   Accepting an offer sets `rider_id` only — the order status stays READY (no
+   READY→ACCEPTED transition; the rider moves it READY → PICKED_UP). The DB
+   row lock + `WHERE` clause serializes concurrent accepts. No `synchronized`,
+   no `ReentrantLock`, no `ConcurrentHashMap` in Java for this.
 
 2. **A rider's reserved + active orders never exceed capacity.**
 
-   ```sql
-   UPDATE riders SET reserved_orders = reserved_orders + 1
-   WHERE id=? AND reserved_orders + active_orders < capacity
-   ```
+   There are no `reserved_orders` / `active_orders` counter columns (dropped in
+   Flyway V5 — they leaked and drifted). Capacity is computed on demand under
+   `SELECT ... FOR UPDATE` on the rider row:
 
-   Backstopped by `CHECK (reserved_orders + active_orders <= capacity)` on
-   `riders`. Several active orders per rider are allowed — there is NO
+   pending unexpired offers for the rider + orders with this `rider_id` in
+   `READY`/`PICKED_UP` must be `< capacity`.
+
+   Several active orders per rider are allowed — there is NO
    one-active-order unique index (deliberate, per the brief).
 
 3. **Dispatch never runs inside an HTTP request.** HTTP endpoints only record
@@ -103,8 +107,8 @@ once `PICKED_UP`/terminal, cancellation goes through support.
    consumer — both off the request threads.
 
    **Idle app must not query Postgres.** Schedulers must not poll Postgres when
-   there is no work (offers sweep, re-dispatch, location sweeper). They only
-   act when Redis/or the DB signals pending work. Render/Neon computes are
+   there is no work (offer expiry sweep, re-dispatch of deferred orders). They
+   only act when Redis/the DB signals pending work. Render/Neon computes are
    billed by active time; an idle app holding a connection burns free compute
    hours. Hikari `minimum-idle=0` and `/health` never touches Postgres.
 
@@ -117,7 +121,8 @@ once `PICKED_UP`/terminal, cancellation goes through support.
 - Rider capacity from the eval hook (`POST /api/eval/actors rider_capacity`);
   several active orders per rider allowed (no one-active-order unique index)
 - **Redis Streams** dispatch queue, fed only **after the DB commit**, with
-  recovery (XAUTOCLAIM of unacked entries + sweeper)
+  recovery (XPENDING + XCLAIM reclaim of unacked entries + expiry sweeper,
+  one-time startup/NOGROUP recovery)
 - **30s offer timeout**, late accept rejected, **60s rider offline** (silent
   pings), **radius search** for nearest rider
 - **SSE tracking** with rider location, status, and **ETA** that updates
@@ -128,7 +133,7 @@ once `PICKED_UP`/terminal, cancellation goes through support.
 
 ---
 
-## API contract (skeleton phase — feature stubs return 501 with the standard error envelope)
+## API contract (all endpoints implemented; standard error envelope everywhere)
 
 | Method | Path | Feature | Notes |
 |---|---|---|---|
@@ -136,12 +141,12 @@ once `PICKED_UP`/terminal, cancellation goes through support.
 | POST | `/api/auth/login` | auth | validates credentials; issues JWT |
 | GET | `/api/auth/me` | auth | authenticated any role; returns caller profile |
 | GET | `/api/auth/admin/me` | auth | ADMIN only; demonstrates role checks (403 for non-admin) |
-| POST | `/api/orders` | order | **Idempotency-Key** header; skeleton stub |
-| POST | `/api/orders/{id}/status` | order | skeleton stub |
+| POST | `/api/orders` | order | customer; **Idempotency-Key** header; creates PLACED |
+| POST | `/api/orders/{id}/status` | order | role- and state-gated conditional transition |
 | POST | `/api/riders/{id}/location` | rider | writes to Redis GEO (not Postgres) |
-| POST | `/api/riders/{id}/offers/{offerId}/accept` | dispatch | skeleton stub |
-| GET | `/api/orders/{id}` | order | skeleton stub |
-| GET | `/api/orders/{id}/track` | tracking | SSE channel (or WebSocket documented in README) |
+| POST | `/api/riders/{id}/offers/{offerId}/accept` | dispatch | sets rider_id; order stays READY; 30s TTL |
+| GET | `/api/orders/{id}` | order | participant or admin |
+| GET | `/api/orders/{id}/track` | tracking | SSE channel (documented in README) |
 | POST | `/api/payments/webhook` | payment | signed webhook; secret `whsec_aiopen_r2_test` |
 | POST | `/api/eval/actors` | eval | test hook; env-flagged on deployment |
 | GET | `/api/riders/{id}/offers` | dispatch | test hook |
@@ -166,7 +171,8 @@ once `PICKED_UP`/terminal, cancellation goes through support.
 `error.code` values (enum `common.ErrorCode`): `VALIDATION_FAILED`,
 `MISSING_PARAMETER`, `RESOURCE_NOT_FOUND`, `INVALID_CREDENTIALS`,
 `TOKEN_INVALID`, `FORBIDDEN`, `ORDER_ALREADY_ASSIGNED`, `RIDER_CAPACITY_EXCEEDED`,
-`OFFER_EXPIRED`, `LATE_ACCEPT`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
+`OFFER_EXPIRED`, `LATE_ACCEPT`, `RATE_LIMITED`, `INVALID_TRANSITION`,
+`IDEMPOTENCY_CONFLICT`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
 
 All controllers throw `common.WebException(errorCode, message)`; the global
 handler maps it to the envelope above. Trace id comes from header

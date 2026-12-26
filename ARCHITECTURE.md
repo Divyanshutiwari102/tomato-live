@@ -71,20 +71,23 @@ Every error answers the standard envelope with an echoed `X-Trace-Id`:
 ## Invariants (enforced in PostgreSQL, never in-memory locks)
 
 1. **One order never has two riders.** `orders.rider_id` is a single nullable
-   column; assignment is one conditional UPDATE:
+   column; assigning an offer sets `rider_id` only — the order status stays
+   READY (no READY→ACCEPTED transition):
 
    ```sql
-   UPDATE orders SET rider_id=?, status='ACCEPTED'
+   UPDATE orders SET rider_id=?
    WHERE id=? AND status='READY' AND rider_id IS NULL
    ```
 
-   The DB row lock + `WHERE` clause serializes concurrent accepts.
+   Accepting an offer sets `rider_id` only — the order status stays READY (no
+   READY→ACCEPTED transition; the rider moves it READY → PICKED_UP). The DB
+   row lock + `WHERE` clause serializes concurrent accepts.
 
-2. **A rider's reserved + active orders never exceed capacity.** Pending
-   unexpired offers plus orders in `READY`/`PICKED_UP` are counted under the
-   rider row lock (`SELECT ... FOR UPDATE`) and compared against capacity; a
-   `CHECK (reserved_orders + active_orders <= capacity)` on `riders` is the
-   backstop. Several active orders per rider are allowed — there is no
+2. **A rider's reserved + active orders never exceed capacity.** There are no
+   `reserved_orders` / `active_orders` counter columns (dropped in Flyway V5).
+   Capacity is counted on demand under `SELECT ... FOR UPDATE` on the rider row:
+   pending unexpired offers plus orders in `READY`/`PICKED_UP` must be `<
+   capacity`. Several active orders per rider are allowed — there is no
    one-active-order unique index, per the brief.
 
 3. **Dispatch never runs inside an HTTP request.** HTTP endpoints only record
@@ -93,33 +96,44 @@ Every error answers the standard envelope with an echoed `X-Trace-Id`:
 
 ## Dispatch
 
-`DispatchScheduler` drains the Redis Stream `dispatch:orders` with a consumer
-group and **manual ack**: an entry is acknowledged only after it has been
-offered; a failure leaves it unacked for redelivery or `XCLAIM` reclamation
-after `dispatch.claim-idle-seconds`. `DispatchService.offerOrder` locks the
-order row, checks no other PENDING offer exists, radius-searches online
-nearby riders via Redis GEO, checks rider capacity, then — inside the same
-PostgreSQL transaction — inserts the `offers` row (`offer_id`, `expires_at`,
-TTL = `offer.ttl-seconds`, default 30s) and appends to the stream **after the
-DB commit** semantics (the offer row is committed before the stream entry is
-consumable).
+`DispatchScheduler` drains Redis Stream `dispatch:orders` (consumer group
+`dispatch:workers`, manual ack) on app JVM threads — never inside an HTTP
+request. When an order reaches READY, `OrderService` publishes
+`{orderId, restaurantId, dropLat, dropLng}` to `dispatch:orders` strictly after
+the DB commit. The scheduler's drain acknowledges an entry only after it has
+been offered; failures stay unacked for XPENDING + XCLAIM reclamation after
+`dispatch.claim-idle-seconds`, and entries for orders that no longer exist are
+acknowledged and dropped so they can't become poison messages.
 
-Offer expiry: `OfferExpirySweeper` marks lapsed PENDING offers EXPIRED and
-re-offers the order to the next rider; the scheduler rolls the dispatch round
-when every online nearby rider was already offered. `XAUTOCLAIM`-style
-reclamation plus the startup recovery (`recoverAfterRedisDataLoss`: expire
-stale PENDING offers, rebuild the Redis expiry set from Postgres, re-queue
-READY orders without a rider or pending offer) handles crashes and Redis data
-loss.
+`DispatchService.offerOrder` locks the order row (`SELECT ... FOR UPDATE`),
+refuses anything not READY with `rider_id IS NULL`, refuses an order that
+already has a PENDING offer, radius-searches nearby ONLINE riders via Redis GEO
+around the pickup location, then — under each candidate rider's row lock —
+counts pending unexpired offers plus the rider's READY/PICKED_UP orders against
+`capacity`. The first rider with spare capacity gets an `offers` row (PENDING,
+`expires_at = now() + 30s`, `offer.ttl-seconds` default 30s) and its expiry is
+recorded in the Redis ZSet `disp:expiry`. If no rider can take the order this
+round it is deferred to the ZSet `disp:retry` (backed off by `retryDeferred`)
+or the order's `dispatch_round` is bumped so the next sweep re-offers from a
+clean set.
+
+Offer expiry: `OfferExpirySweeper` sweeps `disp:expiry`, flips lapsed PENDING
+offers to EXPIRED and re-offers the order to the next rider (the lapsed rider
+stays out of this round). The scheduler rolls the dispatch round when every
+online nearby rider was already offered. Startup/NOGROUP recovery
+(`recoverAfterRedisDataLoss`: expire stale PENDING offers, rebuild `disp:expiry`
+from Postgres, re-queue READY orders without a rider or pending offer) handles
+crashes and Redis data loss — no periodic Postgres polling.
 
 **Observer bug guard:** stream entries for orders that no longer exist are
 acknowledged and dropped — a deleted order cannot leave a poison message that
 is redelivered forever.
 
-Accept is another conditional UPDATE (`offers` must be PENDING and not
-expired; `orders` must be READY with `rider_id IS NULL`), so a late accept
-returns 409 (`OFFER_EXPIRED`/`LATE_ACCEPT`) and a double accept returns
-`ORDER_ALREADY_ASSIGNED`.
+Accept is another conditional UPDATE (`offers` must be PENDING and not expired;
+`orders` must be READY with `rider_id IS NULL`), so a late accept returns 409
+(`OFFER_EXPIRED`/`LATE_ACCEPT`) and a double accept returns
+`ORDER_ALREADY_ASSIGNED`. Accepting sets `rider_id` only — the order stays
+READY.
 
 ## Tracking
 
