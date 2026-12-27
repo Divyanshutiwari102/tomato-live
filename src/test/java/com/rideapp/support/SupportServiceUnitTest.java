@@ -11,6 +11,8 @@ import org.springframework.data.geo.Point;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -42,7 +44,7 @@ class SupportServiceUnitTest {
     when(locations.position("rider1")).thenReturn(new Point(77.6, 12.98));
     when(locations.isOnline("rider1")).thenReturn(true);
     // The client drives native function calling; here the fake just answers.
-    LlmClient llm = (system, user, orderId) -> "The rider is heading your way.";
+    LlmClient llm = (system, user, snapshot) -> "The rider is heading your way.";
 
     SupportService service = new SupportService(orders, locations, mock(TrackingService.class),
         new ObjectMapper(), llm, "key");
@@ -138,8 +140,51 @@ class SupportServiceUnitTest {
   }
 
   @Test
+  void onlineRiderIsNeverReportedOffline() {
+    OrderService orders = mock(OrderService.class);
+    var ord = order("o1", "cust1", "rider1", "READY", NOW);
+    when(orders.findById("o1")).thenReturn(ord);
+    RiderLocationService locations = mock(RiderLocationService.class);
+    when(locations.position("rider1")).thenReturn(new Point(77.6, 12.98));
+    when(locations.isOnline("rider1")).thenReturn(true);
+    // No API key -> deterministic template; an online rider must not appear offline.
+    SupportService service = new SupportService(orders, locations, mock(TrackingService.class),
+        new ObjectMapper(), null, "");
+    String answer = service.ask("cust1", "CUSTOMER", "where is my order?", "o1");
+
+    assertThat(answer).contains("Rider rider1 is at 12.98,77.6");
+    assertThat(answer).doesNotContain("appears offline");
+  }
+
+  @Test
+  void llmSnapshotReportsOnlineRiderWithPosition() {
+    OrderService orders = mock(OrderService.class);
+    var ord = order("o1", "cust1", "rider1", "READY", NOW);
+    when(orders.findById("o1")).thenReturn(ord);
+    RiderLocationService locations = mock(RiderLocationService.class);
+    when(locations.position("rider1")).thenReturn(new Point(77.6, 12.98));
+    when(locations.isOnline("rider1")).thenReturn(true);
+
+    AtomicReference<OrderSnapshot> captured = new AtomicReference<>();
+    LlmClient llm = (system, user, snapshot) -> {
+      captured.set(snapshot);
+      return "The rider is heading your way.";
+    };
+    SupportService service = new SupportService(orders, locations, mock(TrackingService.class),
+        new ObjectMapper(), llm, "key");
+    String answer = service.ask("cust1", "CUSTOMER", "where is my order?", "o1");
+
+    assertThat(answer).isEqualTo("The rider is heading your way.");
+    OrderSnapshot snapshot = captured.get();
+    assertThat(snapshot.rider_assigned()).isEqualTo("rider1");
+    assertThat(snapshot.rider_online()).isTrue();
+    assertThat(snapshot.position()).isEqualTo(Map.of("lat", 12.98, "lng", 77.6));
+    // position, not the model's guess, is what get_order will return to the model.
+    assertThat(snapshot.order_id()).isEqualTo("o1");
+  }
+
+  @Test
   void templateAnswerWithNoOrder() {
-    assertThat(SupportService.templateAnswer("help", null, null, false, null))
-        .contains("order_id");
+    assertThat(SupportService.templateAnswer("help", null)).contains("order_id");
   }
 }

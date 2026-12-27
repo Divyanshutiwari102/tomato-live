@@ -27,6 +27,10 @@ import java.util.Map;
  * invents a status — every answer is grounded in tool results. Without an LLM API
  * key a deterministic template is used instead. Admins additionally get a
  * delay-reason classification for ops.
+ *
+ * All three answer paths (prompt, LLM tools, template) are built from the same
+ * OrderSnapshot — one real snapshot of status, rider_assigned, rider_online,
+ * position, eta_seconds and delay_reason computed from live DB/Redis data.
  */
 @Service
 public class SupportService {
@@ -73,30 +77,22 @@ public class SupportService {
       throw new WebException(ErrorCode.MISSING_PARAMETER, "order_id is required");
     }
 
-    Map<String, Object> riderPosition = null;
-    boolean riderOnline = false;
-    if (order.riderId() != null) {
-      Point position = locationService.position(order.riderId());
-      if (position != null) {
-        riderPosition = Map.of("lat", position.getY(), "lng", position.getX());
-      }
-      riderOnline = locationService.isOnline(order.riderId());
-    }
-
-    Double eta = tracking.etaSeconds(order);
+    // One real snapshot from live DB/Redis data — feeds the prompt, the LLM
+    // tools and the template identically, so none of them can stray from it.
+    OrderSnapshot snapshot = buildSnapshot(order);
 
     String answer;
     if (llm == null) {
-      answer = templateAnswer(question, order, riderPosition, riderOnline, eta);
+      answer = templateAnswer(question, snapshot);
     } else {
-      answer = llmAnswer(question, order, riderPosition, riderOnline);
+      answer = llmAnswer(question, order.id(), snapshot);
       if (answer == null || answer.isBlank()) {
-        answer = templateAnswer(question, order, riderPosition, riderOnline, eta);
+        answer = templateAnswer(question, snapshot);
       }
     }
 
-    if (isLateQuestion(question) && order != null) {
-      String delay = delayReason(order, riderOnline);
+    if (isLateQuestion(question)) {
+      String delay = snapshot.delay_reason();
       if (delay != null) {
         answer = answer + "\nDelay reason" + ("ADMIN".equals(role) ? " for ops" : "") + ": " + delay;
       }
@@ -105,20 +101,24 @@ public class SupportService {
   }
 
   /** Why: LLM-driven answer built on native function calling; any failure falls back to the template. */
-  private String llmAnswer(String question, OrderService.OrderRow order,
-                           Map<String, Object> riderPosition, boolean riderOnline) {
-    Map<String, Object> snapshot = snapshot(order, riderPosition, riderOnline);
+  private String llmAnswer(String question, String orderId, OrderSnapshot snapshot) {
     String system = """
         You are a support agent for a food delivery app. Answer using ONLY the
-        tool results -- never invent a status, rider location, or ETA.
-        Call the native tools (get_order / get_rider_position) when you need
-        real data. Preloaded order snapshot: %s
+        tool results and the preloaded order snapshot -- never invent a status,
+        rider location, or ETA. Call the native tools (get_order /
+        get_rider_position) when you need real data.
+
+        Preloaded order snapshot: %s
+
+        Delay guidance: the snapshot includes delay_reason. It is null when
+        real data shows no clear delay. If delay_reason is null, say that no
+        specific delay is detected and never guess a reason or invent an ETA.
+
         When you have enough information, reply with a short plain-text answer.""".formatted(objectMapper.valueToTree(snapshot));
 
-    String user = "QUESTION: " + question
-        + (order == null ? "" : "\nORDER_ID: " + order.id());
+    String user = "QUESTION: " + question + (orderId == null ? "" : "\nORDER_ID: " + orderId);
     try {
-      return llm.chat(system, user, order.id());
+      return llm.chat(system, user, snapshot);
     } catch (Exception e) {
       log.warn("LLM chat failed, using template answer", e);
       return null;
@@ -126,30 +126,47 @@ public class SupportService {
   }
 
   /** Why: deterministic, LLM-free answer built from the real order snapshot. */
-  static String templateAnswer(String question, OrderService.OrderRow order,
-                               Map<String, Object> riderPosition, boolean riderOnline, Double etaSeconds) {
-    if (order == null) {
+  static String templateAnswer(String question, OrderSnapshot snapshot) {
+    if (snapshot == null || snapshot.order_id() == null) {
       return "I can look up an order by order_id. Share the order id and I will tell you its status and the rider's last known location.";
     }
     StringBuilder out = new StringBuilder();
-    out.append("Order ").append(order.id()).append(" is ").append(order.status().toLowerCase()).append(".");
-    if (order.riderId() != null) {
-      out.append(" Rider ").append(order.riderId());
-      if (riderPosition != null) {
-        out.append(" is at ").append(riderPosition.get("lat")).append(",").append(riderPosition.get("lng"));
+    out.append("Order ").append(snapshot.order_id()).append(" is ").append(snapshot.status().toLowerCase()).append(".");
+    if (snapshot.rider_assigned() != null) {
+      out.append(" Rider ").append(snapshot.rider_assigned());
+      if (snapshot.position() != null) {
+        out.append(" is at ").append(snapshot.position().get("lat")).append(",").append(snapshot.position().get("lng"));
       }
-      if (!riderOnline) {
+      if (!snapshot.rider_online()) {
         out.append(" but appears offline");
       }
     }
-    if (etaSeconds != null) {
-      out.append(" ETA about ").append(Math.round(etaSeconds)).append(" seconds.");
+    Double eta = snapshot.eta_seconds();
+    if (eta != null && eta > 0) {
+      out.append(" ETA about ").append(Math.round(eta)).append(" seconds.");
     }
-    switch (order.status()) {
+    switch (snapshot.status()) {
       case "DELIVERED" -> out.append(" It has been delivered.");
       case "CANCELLED" -> out.append(" It was cancelled.");
     }
     return out.toString();
+  }
+
+  /** Why: builds the one real snapshot fed to the prompt, the tools and the template. */
+  private OrderSnapshot buildSnapshot(OrderService.OrderRow order) {
+    String riderId = order.riderId();
+    Map<String, Object> position = null;
+    boolean riderOnline = false;
+    if (riderId != null) {
+      Point point = locationService.position(riderId);
+      if (point != null) {
+        position = Map.of("lat", point.getY(), "lng", point.getX());
+      }
+      riderOnline = locationService.isOnline(riderId);
+    }
+    return new OrderSnapshot(
+        order.id(), order.status(), riderId, riderOnline, position,
+        tracking.etaSeconds(order), delayReason(order, riderOnline));
   }
 
   /** Why: true when the question asks why the order is late -- answered from real data instead of the LLM. */
@@ -178,44 +195,23 @@ public class SupportService {
 
   /* ---------- helpers ---------- */
 
-  private Map<String, Object> snapshot(OrderService.OrderRow order,
-                                       Map<String, Object> riderPosition, boolean riderOnline) {
-    Map<String, Object> out = new LinkedHashMap<>();
-    if (order == null) {
-      out.put("order_id", null);
-      out.put("status", null);
-      out.put("rider_online", false);
-      out.put("rider_position", null);
-      return out;
-    }
-    out.put("order_id", order.id());
-    out.put("status", order.status());
-    out.put("customer_id", order.customerId());
-    out.put("restaurant_id", order.restaurantId());
-    out.put("rider_id", order.riderId());
-    out.put("total", order.total());
-    out.put("drop_lat", order.dropLat());
-    out.put("drop_lng", order.dropLng());
-    out.put("rider_online", riderOnline);
-    out.put("rider_position", riderPosition);
-    return out;
-  }
-
-  /** Why: active orders with a delay reason, for the admin ops view. */
+  /** Why: active orders with a delay reason, for the admin ops view — same snapshot build as the ask path. */
   public List<Delay> delays() {
     List<Delay> out = new ArrayList<>();
     for (OrderService.OrderRow order : orderService.activeOrders()) {
-      String riderId = order.riderId();
-      Point position = riderId == null ? null : locationService.position(riderId);
-      boolean riderOnline = riderId != null && locationService.isOnline(riderId);
-      String delay = delayReason(order, riderOnline);
+      OrderSnapshot snapshot = buildSnapshot(order);
+      String delay = snapshot.delay_reason();
       if (delay == null) {
         continue; // no clear delay from real data
       }
-      Double eta = tracking.etaSeconds(order);
-      out.add(new Delay(order.id(), order.status(), riderId, delay, eta,
-          position == null ? null : position.getY(),
-          position == null ? null : position.getX()));
+      Double riderLat = null;
+      Double riderLng = null;
+      if (snapshot.position() != null) {
+        riderLat = (Double) snapshot.position().get("lat");
+        riderLng = (Double) snapshot.position().get("lng");
+      }
+      out.add(new Delay(order.id(), order.status(), snapshot.rider_assigned(), delay,
+          snapshot.eta_seconds(), riderLat, riderLng));
     }
     return out;
   }

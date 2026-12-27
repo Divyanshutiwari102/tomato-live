@@ -1,13 +1,9 @@
 package com.rideapp.support;
 
-import com.rideapp.order.OrderService;
-import com.rideapp.rider.RiderLocationService;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
 
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -17,14 +13,16 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.sun.net.httpserver.HttpServer;
+
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.verify;
 
 /**
  * Stub-HTTP-server test for GeminiLlmClient: verifies the API key travels in
  * the x-goog-api-key header (never in the URL or error messages), the model's
  * content turn is appended unchanged before each functionResponse turn, and
- * tools read only the authorized order (ignoring ids the model chooses).
+ * tools return the real order snapshot (ignoring any ids the model chooses) —
+ * so an online rider with a position is never reported offline.
  */
 class GeminiLlmClientStubTest {
 
@@ -72,22 +70,19 @@ class GeminiLlmClientStubTest {
   }
 
   @Test
-  void sendsApiKeyInHeaderAppendsModelTurnAndIgnoresModelChosenId() {
-    OrderService orders = Mockito.mock(OrderService.class);
-    OrderService.OrderRow order = new OrderService.OrderRow(
-        "authorized-order", "cust1", "rest1", "rider-1", "READY",
-        java.math.BigDecimal.valueOf(2000), true, null, 12.97, 77.59,
-        java.time.Instant.now(), java.time.Instant.now());
-    Mockito.when(orders.findById("authorized-order")).thenReturn(order);
-
-    RiderLocationService locations = Mockito.mock(RiderLocationService.class);
+  void sendsApiKeyInHeaderAppendsModelTurnAndReturnsRealSnapshot() {
     ObjectMapper mapper = new ObjectMapper();
 
     String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     GeminiLlmClient client = new GeminiLlmClient(
-        orders, locations, mapper, "test-key-123", "gemini-3.5-flash-lite", baseUrl);
+        mapper, "test-key-123", "gemini-3.5-flash-lite", baseUrl);
 
-    String answer = client.chat("system", "where is my order?", "authorized-order");
+    // Rider is online with a real position — the snapshot must carry it.
+    Map<String, Object> position = Map.of("lat", 12.97, "lng", 77.59);
+    OrderSnapshot snapshot = new OrderSnapshot(
+        "authorized-order", "READY", "rider-1", true, position, null, null);
+
+    String answer = client.chat("system", "where is my order?", snapshot);
     assertThat(answer).isEqualTo("The rider is heading your way.");
 
     // Two round-trips happened (function call then final answer).
@@ -108,8 +103,14 @@ class GeminiLlmClientStubTest {
     assertThat(secondTurn).contains("\"functionResponse\"");
     assertThat(secondTurn).contains("get_order");
 
-    // The tool read the authorized order, not the model-chosen id.
-    verify(orders).findById("authorized-order");
-    org.mockito.Mockito.verifyNoMoreInteractions(orders);
+    // The tool returned the real snapshot: rider_online true with a position,
+    // not hardcoded rider_online=false / rider_position=null.
+    assertThat(secondTurn).contains("\"rider_online\":true");
+    assertThat(secondTurn).contains("\"lat\":12.97");
+    assertThat(secondTurn).contains("\"lng\":77.59");
+    assertThat(secondTurn).contains("\"order_id\":\"authorized-order\"");
+
+    // The model-chosen id was ignored: the tool result carries the snapshot's order id,
+    // and nothing else in the request depends on "model-chosen-id".
   }
 }

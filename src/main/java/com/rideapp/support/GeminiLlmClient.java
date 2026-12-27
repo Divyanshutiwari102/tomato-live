@@ -2,16 +2,13 @@ package com.rideapp.support;
 
 import com.rideapp.common.ErrorCode;
 import com.rideapp.common.WebException;
-import com.rideapp.order.OrderService;
-import com.rideapp.order.OrderService.OrderRow;
-import com.rideapp.rider.RiderLocationService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.geo.Point;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
@@ -27,15 +24,17 @@ import java.util.Map;
 /**
  * Calls the Gemini REST API with native function calling (default model
  * gemini-3.5-flash-lite) for M7 support answers. Declares get_order and
- * get_rider_position as native tools, executes the calls the model requests
- * against real DB/Redis data, and returns the final answer. Connect/read
- * timeouts are set so a slow model call never blocks a request thread.
- * The API key is sent in the x-goog-api-key header, never in the URL or error
- * messages. Tools only read the order already authorized for this request
- * (and its rider), ignoring any ids the model chooses. Registered only when
- * llm.api-key is set; without it SupportService answers from a deterministic
- * template, so the feature degrades gracefully without a model key and never
- * blocks context startup.
+ * get_rider_position as native tools. The tools do not re-derive anything:
+ * get_order returns the OrderSnapshot built by SupportService from real DB/Redis
+ * data (status, rider_assigned, rider_online, position, eta_seconds,
+ * delay_reason), so an online rider with a position is never reported offline.
+ * The model's chosen ids are ignored — tools only read the snapshot of the
+ * order already authorized for this request. Connect/read timeouts are set so a
+ * slow model call never blocks a request thread. The API key is sent in the
+ * x-goog-api-key header, never in the URL or error messages. Registered only
+ * when llm.api-key is set; without it SupportService answers from a
+ * deterministic template, so the feature degrades gracefully without a model
+ * key and never blocks context startup.
  */
 @Service
 @ConditionalOnProperty(name = "llm.api-key", matchIfMissing = false)
@@ -48,23 +47,18 @@ public class GeminiLlmClient implements LlmClient {
   private static final int MAX_ROUNDS = 3;
 
   private final ObjectMapper objectMapper;
-  private final OrderService orderService;
-  private final RiderLocationService locationService;
   private final HttpClient http;
   private final String apiKey;
   private final String model;
   private final String baseUrl;
 
-  public GeminiLlmClient(OrderService orderService, RiderLocationService locationService,
-                         ObjectMapper objectMapper,
+  public GeminiLlmClient(ObjectMapper objectMapper,
                          @Value("${llm.api-key:}") String apiKey,
                          @Value("${llm.model:gemini-3.5-flash-lite}") String model,
                          @Value("${llm.base-url:https://generativelanguage.googleapis.com/v1beta}") String baseUrl) {
     this.http = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
         .build();
-    this.orderService = orderService;
-    this.locationService = locationService;
     this.objectMapper = objectMapper;
     this.apiKey = apiKey;
     this.model = model;
@@ -73,7 +67,7 @@ public class GeminiLlmClient implements LlmClient {
   }
 
   @Override
-  public String chat(String system, String user, String orderId) {
+  public String chat(String system, String user, OrderSnapshot orderSnapshot) {
     if (apiKey == null || apiKey.isBlank()) {
       throw new WebException(ErrorCode.INTERNAL_ERROR, "no LLM API key configured");
     }
@@ -81,29 +75,17 @@ public class GeminiLlmClient implements LlmClient {
       List<Map<String, Object>> declarations = new ArrayList<>();
       declarations.add(Map.of(
           "name", "get_order",
-          "description", "Look up the authorized order's current snapshot: id, status, rider, total, and drop-off location.",
+          "description", "Return the authorized order's current snapshot: id, status, rider_assigned, rider_online, position, eta_seconds, delay_reason.",
           "parameters", Map.of("type", "object", "properties",
               Map.of("order_id", Map.of("type", "string")), "required", List.of("order_id"))));
       declarations.add(Map.of(
           "name", "get_rider_position",
-          "description", "Look up the authorized order's rider last known position (lat/lng), or not found if never pinged.",
+          "description", "Return the assigned rider's last known position (lat/lng), or not found if never pinged.",
           "parameters", Map.of("type", "object", "properties",
               Map.of("rider_id", Map.of("type", "string")), "required", List.of("rider_id"))));
       List<Map<String, Object>> tools = new ArrayList<>();
       tools.add(Map.of("functionDeclarations", declarations));
       Map<String, Object> toolConfig = Map.of("functionCallingConfig", Map.of("mode", "AUTO"));
-
-      // Tools only read the order already authorized for this request (and its
-      // rider); any ids the model chooses are ignored. Look it up once so the
-      // tool reuses the same row instead of hitting the DB again.
-      OrderRow authorizedOrder = null;
-      String authorizedRiderId = null;
-      try {
-        authorizedOrder = orderService.findById(orderId);
-        authorizedRiderId = authorizedOrder.riderId();
-      } catch (Exception ignored) {
-        // order not found; the tool will report not-found to the model
-      }
 
       // Conversation turns: user question, then model turn + tool results round
       // by round. The model's content is appended unchanged (including thought /
@@ -163,11 +145,11 @@ public class GeminiLlmClient implements LlmClient {
         // Append the model's content turn unchanged before feeding tool results back.
         turns.add(Map.of("role", "model", "parts", modelParts));
 
-        // Execute the requested native tools against real DB/Redis data — only
-        // the authorized order and its rider; model-chosen ids are ignored.
+        // Execute the requested native tools against the real order snapshot —
+        // only the authorized order and its rider; model-chosen ids are ignored.
         List<Map<String, Object>> resultParts = new ArrayList<>();
         for (Map<String, Object> call : calls) {
-          JsonNode result = executeTool((String) call.get("name"), authorizedOrder, authorizedRiderId);
+          JsonNode result = executeTool((String) call.get("name"), orderSnapshot);
           Map<String, Object> functionResponse = new LinkedHashMap<>();
           if (call.get("id") != null) {
             functionResponse.put("id", call.get("id"));
@@ -186,12 +168,12 @@ public class GeminiLlmClient implements LlmClient {
     }
   }
 
-  /** Why: execute one native tool call against real DB/Redis data and return the result. */
-  private JsonNode executeTool(String name, OrderRow authorizedOrder, String riderId) {
+  /** Why: execute one native tool call against the real order snapshot and return the result. */
+  private JsonNode executeTool(String name, OrderSnapshot orderSnapshot) {
     try {
       return switch (name) {
-        case "get_order" -> orderSnapshot(authorizedOrder); // ignore model's order_id
-        case "get_rider_position" -> riderPosition(riderId); // ignore model's rider_id
+        case "get_order" -> objectMapper.valueToTree(orderSnapshot); // the real snapshot, never hardcoded offline
+        case "get_rider_position" -> riderPosition(orderSnapshot); // ignore model's rider_id
         default -> objectMapper.createObjectNode().put("error", "unknown tool: " + name);
       };
     } catch (Exception e) {
@@ -200,49 +182,18 @@ public class GeminiLlmClient implements LlmClient {
     }
   }
 
-  private JsonNode orderSnapshot(OrderRow order) {
-    try {
-      return objectMapper.valueToTree(snapshot(order, null, false));
-    } catch (Exception e) {
-      return objectMapper.createObjectNode().put("error", "order not found");
+  private JsonNode riderPosition(OrderSnapshot orderSnapshot) {
+    ObjectNode node = objectMapper.createObjectNode();
+    if (orderSnapshot.rider_assigned() == null) {
+      return node.put("error", "no rider assigned to this order");
     }
-  }
-
-  private JsonNode riderPosition(String riderId) {
-    if (riderId == null || riderId.isBlank()) {
-      return objectMapper.createObjectNode().put("error", "rider_id is required");
+    node.put("rider_id", orderSnapshot.rider_assigned());
+    if (orderSnapshot.position() == null) {
+      return node.putNull("position");
     }
-    Point position = locationService.position(riderId);
-    if (position == null) {
-      return objectMapper.createObjectNode().put("rider_id", riderId).putNull("position");
-    }
-    return objectMapper.createObjectNode()
-        .put("rider_id", riderId)
-        .put("lat", position.getY())
-        .put("lng", position.getX());
-  }
-
-  private Map<String, Object> snapshot(OrderRow order,
-                                       Map<String, Object> riderPosition, boolean riderOnline) {
-    Map<String, Object> out = new LinkedHashMap<>();
-    if (order == null) {
-      out.put("order_id", null);
-      out.put("status", null);
-      out.put("rider_online", false);
-      out.put("rider_position", null);
-      return out;
-    }
-    out.put("order_id", order.id());
-    out.put("status", order.status());
-    out.put("customer_id", order.customerId());
-    out.put("restaurant_id", order.restaurantId());
-    out.put("rider_id", order.riderId());
-    out.put("total", order.total());
-    out.put("drop_lat", order.dropLat());
-    out.put("drop_lng", order.dropLng());
-    out.put("rider_online", riderOnline);
-    out.put("rider_position", riderPosition);
-    return out;
+    return node
+        .put("lat", (Double) orderSnapshot.position().get("lat"))
+        .put("lng", (Double) orderSnapshot.position().get("lng"));
   }
 
   /** Why: POST to the model endpoint with the API key in the x-goog-api-key header (never URL). */

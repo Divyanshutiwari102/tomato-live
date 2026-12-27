@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.TimeUnit;
 
 /**
  * M5 live tracking: SSE subscribers of an order get a snapshot on connect and
@@ -171,7 +172,8 @@ public class TrackingService implements ApplicationListener<OrderStatusChangedEv
   }
 
   /** Why: send a comment heartbeat on every open SSE connection so proxies/load balancers do not drop idle streams. */
-  @Scheduled(fixedDelayString = "${tracking.heartbeat-interval-seconds:15}")
+  @Scheduled(fixedDelayString = "${tracking.heartbeat-interval-seconds:15}",
+      timeUnit = TimeUnit.SECONDS)
   public void heartbeat() {
     for (var entry : subscribers.entrySet()) {
       String orderId = entry.getKey();
@@ -287,6 +289,13 @@ public class TrackingService implements ApplicationListener<OrderStatusChangedEv
    * Public so support/delays compute the same ETA the tracking stream shows.
    */
   public Double etaSeconds(OrderService.OrderRow order) {
+    // Delivered: already there. Cancelled: no ETA meaningful.
+    if ("DELIVERED".equals(order.status())) {
+      return 0.0;
+    }
+    if ("CANCELLED".equals(order.status())) {
+      return null;
+    }
     Point rider = riderLocation(order.riderId());
     Double dropLat = order.dropLat();
     Double dropLng = order.dropLng();

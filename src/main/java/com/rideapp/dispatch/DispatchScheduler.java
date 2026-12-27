@@ -23,6 +23,7 @@ import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -145,7 +146,8 @@ public class DispatchScheduler {
   }
 
   /** Why: retry deferred orders once the backoff passed — Redis only, no idle Postgres polling. */
-  @Scheduled(fixedDelayString = "${dispatch.retry-sweep-interval-seconds:10}")
+  @Scheduled(fixedDelayString = "${dispatch.retry-sweep-interval-seconds:10}",
+      timeUnit = TimeUnit.SECONDS)
   public void retryDeferred() {
     long now = java.time.Instant.now().getEpochSecond();
     Set<String> due;

@@ -8,6 +8,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * M4: sweeps the expiry sorted set — marks lapsed PENDING offers EXPIRED,
@@ -29,7 +30,8 @@ public class OfferExpirySweeper {
   }
 
   /** Why: expire offers whose ttl passed and hand the order to another rider. */
-  @Scheduled(fixedDelayString = "${dispatch.expiry-sweep-interval-seconds:5}")
+  @Scheduled(fixedDelayString = "${dispatch.expiry-sweep-interval-seconds:5}",
+      timeUnit = TimeUnit.SECONDS)
   public void sweep() {
     long now = java.time.Instant.now().getEpochSecond();
     Set<String> expired = redis.opsForZSet().rangeByScore(DispatchService.EXPIRY_KEY, 0, now);
