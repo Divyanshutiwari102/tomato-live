@@ -24,10 +24,10 @@ JWTs carrying `ROLE_*` authorities.
 |---|---|---|---|
 | PLACED | ACCEPTED | restaurant accepts, only after payment succeeds | restaurant |
 | ACCEPTED | READY | food ready | restaurant |
-| READY | ACCEPTED | dispatcher offers → rider accepts within 30s | dispatcher / rider |
-| ACCEPTED | PICKED_UP | rider marks pickup | rider |
-| PICKED_UP | DELIVERED | rider marks drop-off | rider |
-| PLACED / ACCEPTED / READY | CANCELLED | customer cancels (before pickup; after pickup via support) | customer / support |
+| READY | READY | rider accepts an offer within 30s; only `rider_id` is set | rider |
+| READY | PICKED_UP | assigned rider marks pickup | rider |
+| PICKED_UP | DELIVERED | assigned rider marks drop-off | rider |
+| PLACED / ACCEPTED / READY | CANCELLED | owning customer cancels | customer |
 
 `CANCELLED` and `DELIVERED` are terminal.
 
@@ -125,10 +125,6 @@ online nearby rider was already offered. Startup/NOGROUP recovery
 from Postgres, re-queue READY orders without a rider or pending offer) handles
 crashes and Redis data loss — no periodic Postgres polling.
 
-**Observer bug guard:** stream entries for orders that no longer exist are
-acknowledged and dropped — a deleted order cannot leave a poison message that
-is redelivered forever.
-
 Accept is another conditional UPDATE (`offers` must be PENDING and not expired;
 `orders` must be READY with `rider_id IS NULL`), so a late accept returns 409
 (`OFFER_EXPIRED`/`LATE_ACCEPT`) and a double accept returns
@@ -140,8 +136,18 @@ READY.
 `POST /api/riders/{id}/location` writes the position to Redis GEO (+ last-seen)
 only — never Postgres per ping. A rider silent longer than 60s is offline.
 `GET /api/orders/{id}/track` is an SSE stream publishing status, rider position
-and ETA (haversine estimate from the rider's last ping to the drop-off,
-refreshed on every ping via `TrackingService.onRiderPing`).
+and ETA, refreshed on every ping via `TrackingService.onRiderPing`. Before
+pickup the ETA is rider → restaurant → drop; after pickup it is rider → drop
+(straight-line distance at a fixed speed).
+
+## How location writes scale
+
+Each ping is two Redis writes (`GEOADD` and a last-seen sorted set) and no
+Postgres write, so write cost does not grow the database. It does do one
+Postgres **read** per ping, to find the rider's active orders for tracking. At
+100 riders pinging every 5s that is about 20 reads per second. Next steps would
+be to cache rider → active orders in Redis, skip the read when nobody is
+subscribed, and partition location keys by city.
 
 ## Payments
 
@@ -188,8 +194,3 @@ return 429 in the standard error envelope with code `RATE_LIMITED` and a
 
 `docker compose` (Postgres 15, Redis 7, app on `8081`→`8080`). Eval hook is
 enabled in compose (`EVAL_HOOKS_ENABLED=true`); off otherwise.
-
-> Submission rules: the public repo contains `README.md` and
-> `ARCHITECTURE.md`; the deployed live link must work without the author and
-> stay up until **31 Jan 2027**. Keep these rules visible in `CLAUDE.md` and
-> `docs/DESIGN.md`.

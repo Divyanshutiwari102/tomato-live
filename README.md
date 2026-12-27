@@ -6,6 +6,8 @@ and answers support questions from real order data. Modular monolith, packages
 by feature: `com.rideapp.{common, auth, order, rider, dispatch, tracking,
 payment, support, eval}`.
 
+**Live:** https://tomato-live-dol7.onrender.com (API docs: `/docs`, health: `/health`)
+
 ## Requirements
 
 - Java 21 (Temurin), Maven 3.9.9
@@ -27,7 +29,7 @@ payment, support, eval}`.
 ## Run locally
 
 ```bash
-mvn -q verify                                    # build + unit tests
+mvn -q verify                                    # build + integration tests (needs Docker)
 docker compose up -d --build                     # postgres + redis + app
 curl -i http://localhost:8081/health           # 200 (compose maps 8081 -> 8080)
 curl -i http://localhost:8081/docs             # springdoc UI
@@ -35,7 +37,7 @@ curl -i http://localhost:8081/docs             # springdoc UI
 
 ## Configuration
 
-| Env var | Default | Meaning |
+| Env var / property | Default | Meaning |
 |---|---|---|
 | `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | — | PostgreSQL connection |
 | `REDIS_HOST`, `REDIS_PORT` | localhost, 6379 | Redis connection |
@@ -44,15 +46,15 @@ curl -i http://localhost:8081/docs             # springdoc UI
 | `EVAL_HOOKS_ENABLED` | false | `POST /api/eval/actors` test hook (on in docker compose) |
 | `dispatch.enabled` | true | Offer scheduler + Redis stream consumer |
 | `dispatch.radius-km` | 5 | Nearest-rider search radius (km) |
-| `offer.ttl-seconds` | 30 | Offer accept window |
+| `OFFER_TTL_SECONDS` | 30 | Offer accept window |
 | `dispatch.claim-idle-seconds` | 30 | Unacked stream entry reclaim idle time |
 | `dispatch.drain-interval-milliseconds` | 500 | Stream drain sweep |
 | `dispatch.retry-sweep-interval-seconds` | 10 | Deferred order re-sweep |
-| `llm.api-key` | (unset) | Gemini key; unset ⇒ template-only support answers |
-| `llm.model` | gemini-3.5-flash-lite | |
+| `LLM_API_KEY` | (unset) | Gemini key; unset ⇒ template-only support answers |
+| `LLM_MODEL` | gemini-3.5-flash-lite | |
 | `llm.base-url` | https://generativelanguage.googleapis.com/v1beta | |
 | `rate.limit.enabled` | true | Redis fixed-window rate limiter |
-| `rate.limit.requests-per-window` | 60 | Requests per window per path + client IP |
+| `RATE_LIMIT_REQUESTS_PER_WINDOW` | 60 | Requests per window per path + client IP |
 | `rate.limit.window-seconds` | 60 | Window length |
 | `rate.limit.paths` | /api/auth/register,/api/auth/login,/api/support/ask | Rate-limited paths |
 
@@ -81,7 +83,8 @@ curl -i -X POST localhost:8081/api/auth/register \
   -H 'Content-Type: application/json' \
   -d '{"email":"c@example.com","password":"pass123","role":"customer"}'
 curl -i -X POST localhost:8081/api/auth/login \
-  -d '{"email":"c@example.com","password":"pass123","role":"customer"}'
+  -H 'Content-Type: application/json' \
+  -d '{"email":"c@example.com","password":"pass123"}'
 ```
 
 The login/register responses include a bearer `token`; pass it as
@@ -99,18 +102,21 @@ curl -i -X POST localhost:8081/api/orders \
 curl -i -X POST localhost:8081/api/orders/<id>/status \
   -H 'Authorization: Bearer <rest-token>' \
   -H 'Content-Type: application/json' -d '{"status":"ACCEPTED"}'   # or READY
-curl -i localhost:8081/api/orders/<id>                             # view
+curl -i localhost:8081/api/orders/<id> -H 'Authorization: Bearer <token>'   # view
 curl -i -X POST localhost:8081/api/orders/<id>/status \
-  -H 'Authorization: Bearer <rider-token>' -d '{"status":"PICKED_UP"}'   # or DELIVERED
+  -H 'Authorization: Bearer <rider-token>' \
+  -H 'Content-Type: application/json' -d '{"status":"PICKED_UP"}'   # or DELIVERED
 ```
 
 Lifecycle: `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, terminal
-`CANCELLED`. Transitions are role- and state-gated.
+`CANCELLED`. Transitions are role- and state-gated. Only the owning customer can
+cancel, and only from PLACED, ACCEPTED or READY.
 
 ### Dispatch (offers, runs off the request threads)
 
 ```
-curl -i localhost:8081/api/riders/<rider-id>/offers   # pending offers (rider only)
+curl -i localhost:8081/api/riders/<rider-id>/offers \
+  -H 'Authorization: Bearer <rider-token>'            # pending offers
 curl -i -X POST localhost:8081/api/riders/<id>/offers/<offerId>/accept \
   -H 'Authorization: Bearer <rider-token>'
 ```
@@ -122,7 +128,11 @@ accept; a late accept returns 409.
 ### Tracking (SSE)
 
 ```
-curl -N localhost:8081/api/orders/<id>/track   # SSE: status, rider position, ETA
+curl -N localhost:8081/api/orders/<id>/track \
+  -H 'Authorization: Bearer <cust-token>'        # SSE: snapshot, status, location
+curl -i -X POST localhost:8081/api/riders/<rider-id>/location \
+  -H 'Authorization: Bearer <rider-token>' \
+  -H 'Content-Type: application/json' -d '{"lat":12.97,"lng":77.59}'
 ```
 
 Riders write location via `POST /api/riders/{id}/location` (Redis GEO only,
@@ -133,12 +143,13 @@ haversine estimate updated as the rider moves.
 
 ```
 curl -i -X POST localhost:8081/api/payments/webhook \
-  -H 'X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")}' \
+  -H 'X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")>' \
+  -H 'Content-Type: application/json' \
   -d '{"id":"...","type":"payment.succeeded","data":{"order_id":"...","amount":...}}'
 ```
 
-Webhook secret: `whsec_aiopen_r2_test`. Signature verified; duplicate webhook
-ids are rejected (replay protection).
+Webhook secret (test value from the brief): `whsec_aiopen_r2_test`. Timestamps
+older than 5 minutes are rejected. A repeated event id changes nothing.
 
 ### AI support (M7)
 
@@ -159,6 +170,7 @@ with a delay reason (`stalled_before_pickup`, `stalled_en_route`,
 
 ```
 curl -i -X POST localhost:8081/api/eval/actors \
+  -H 'Content-Type: application/json' \
   -d '{"riders":100,"restaurants":5,"customers":10,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}'
 ```
 
@@ -184,16 +196,20 @@ Returns actors with ids and signed JWTs. Requires `EVAL_HOOKS_ENABLED=true`
 - **Rate limiting:** Redis fixed-window counters on register/login/support/ask;
   `429` in the standard error envelope; fail-open if Redis is down.
 
-## Known limits / what is not claimed
+## Simulator
 
-- The `POST /api/test/reset` and `POST /api/test/seed` hooks from the brief's
-  skeleton phase were removed; they are not part of this implementation.
-- Order cancellation after pickup is handled through support, not a standalone
-  cancel endpoint.
-- The LLM client degrades to a template when `llm.api-key` is unset.
+```
+python scripts/simulate.py --base-url http://localhost:8081
+```
 
-## Submission rules
+## Known limits
 
-- Public repo contains `README.md` and `ARCHITECTURE.md`.
-- The deployed live link must work without the author and stay up until
-  **31 Jan 2027**.
+- Load: 200 orders / 100 riders passed on local Docker. On the free live
+  deployment only a 20 order / 20 rider run has completed, with about 44s average
+  from order creation to delivery.
+- Each location ping also reads Postgres once, to find orders to push to
+  trackers.
+- A picked-up order cannot be cancelled by anyone.
+- ETA is straight-line distance at a fixed speed, not road routing.
+- Runs as a single app instance.
+- Without `LLM_API_KEY`, support answers come from a template.
