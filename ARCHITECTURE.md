@@ -138,7 +138,7 @@ Every error answers the standard envelope with an echoed `X-Trace-Id`:
 `error.code` values: `VALIDATION_FAILED`, `MISSING_PARAMETER`,
 `RESOURCE_NOT_FOUND`, `INVALID_CREDENTIALS`, `TOKEN_INVALID`, `FORBIDDEN`,
 `ORDER_ALREADY_ASSIGNED`, `RIDER_CAPACITY_EXCEEDED`, `OFFER_EXPIRED`,
-`LATE_ACCEPT`, `RATE_LIMITED`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
+`LATE_ACCEPT`, `RATE_LIMITED`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`,`INVALID_TRANSITION`, `IDEMPOTENCY_CONFLICT`.
 
 ## Invariants (enforced in PostgreSQL, never in-memory locks)
 
@@ -249,7 +249,7 @@ Any failure or blank answer falls back to a deterministic template built from
 the same real order snapshot, so the feature degrades gracefully without a
 model key and never blocks context startup (`@ConditionalOnProperty`).
 
-Admins asking "why is it late?" additionally get a delay reason classified from
+Customers and admins asking "why is it late?" get a delay reason classified from
 real data: `stalled_before_pickup`, `stalled_en_route`, `rider_offline`,
 `unassigned`, or none. `GET /api/support/delays` lists all active orders with
 a delay reason for ops.
