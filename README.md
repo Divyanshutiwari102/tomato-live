@@ -202,6 +202,56 @@ Returns actors with ids and signed JWTs. Requires `EVAL_HOOKS_ENABLED=true`
 python scripts/simulate.py --base-url http://localhost:8081
 ```
 
+## Environment file
+
+Copy `.env.example` to see every variable. `docker compose` already sets local
+values; the app itself reads real environment variables, not the file.
+
+## Test logins (live)
+
+| Role | Email | Password |
+|---|---|---|
+| customer | demo.customer@example.com | DemoPass123 |
+| restaurant | demo.restaurant@example.com | DemoPass123 |
+| rider | demo.rider@example.com | DemoPass123 |
+
+Log in with `POST /api/auth/login`. A restaurant made through public
+registration has no location, so its orders are not dispatched. For the full
+dispatch flow use `POST /api/eval/actors`. Admin credentials are set by
+environment variables and are not published.
+
+## Feature status
+
+| Item | Status |
+|---|---|
+| M1 Auth and roles | Done |
+| M2 State machine, idempotent create | Done |
+| M3 Rider locations, 60s offline | Done |
+| M4 Dispatch, 30s timeout, no double assignment | Done; see load limits below |
+| M5 SSE tracking with ETA | Done |
+| M6 Signed payment webhook | Done |
+| M7 AI support and delay reasons | Done |
+| G1 Race tests | Done; two dispatch tests have failed when run beside the local Docker app, cause not confirmed |
+| G2 Simulator | Done |
+| Bonus: rate limiting | Done |
+| Bonus: route batching, surge-aware assignment | Not built |
+
+## AI usage log
+
+| Tool | Used for |
+|---|---|
+| Claude Code (CLI) | Generated the code, tests, migrations and docs, one feature per prompt |
+| Claude (chat) | Planned the steps, wrote the prompts, reviewed the code, corrected docs, guided deployment |
+| Gemini API | Used inside the app for `/api/support/ask` |
+
+My part: ran the prompts, set up Neon, Render and UptimeRobot, ran the live
+tests and reported failures back.
+
+Problems found through review and live testing, then fixed: pickup checked the
+wrong state, rider capacity was never released, location API did not accept
+`lat`/`lng`, scheduler timers ran in milliseconds instead of seconds, and the
+AI tool always reported the rider offline.
+
 ## Known limits
 
 - Load: 200 orders / 100 riders passed on local Docker. On the free live

@@ -8,6 +8,78 @@ dispatch, live tracking, and AI-assisted support. Packages by feature under
 `payment`, `support`, `eval`. PostgreSQL is the source of truth; Redis (GEO +
 Streams) holds rider locations and the dispatch queue only.
 
+## Diagram
+
+```mermaid
+flowchart LR
+  C[Customer] -->|orders, support| API
+  R[Restaurant] -->|status| API
+  D[Rider] -->|location, accept| API
+  P[Payment provider] -->|signed webhook| API
+  subgraph APP[Spring Boot app]
+    API[REST API]
+    W[Dispatch worker]
+    S[SSE tracking]
+  end
+  API --> PG[(PostgreSQL)]
+  API -->|locations, stream| RD[(Redis)]
+  RD --> W
+  W --> PG
+  API --> S
+  S -->|live events| C
+  API -->|support| G[Gemini API]
+```
+
+## Data model
+
+```mermaid
+erDiagram
+  app_users ||--o| riders : "is a"
+  app_users ||--o| restaurants : "is a"
+  app_users ||--o{ orders : "places"
+  orders ||--o{ offers : "has"
+  app_users ||--o{ offers : "receives"
+  orders ||--o{ payment_events : "paid by"
+  orders {
+    uuid id
+    uuid customer_id
+    uuid restaurant_id
+    uuid rider_id
+    text status
+    numeric total
+    bool paid
+    text idempotency_key
+  }
+  offers {
+    uuid offer_id
+    uuid order_id
+    uuid rider_id
+    text status
+    timestamptz expires_at
+    int round
+  }
+  riders {
+    uuid id
+    int capacity
+  }
+  payment_events {
+    text event_id
+    uuid order_id
+    numeric amount
+  }
+```
+
+## Trade-offs
+
+| Choice | Why | Cost |
+|---|---|---|
+| Row locks in PostgreSQL, not Redis locks | One source of truth; the lock and the write commit together | Dispatch load lands on the database |
+| Count capacity on demand, no counters | Counters drifted when not released | Extra query on every offer and accept |
+| Redis for locations | Cheap, fast writes and radius search | Positions are lost if Redis restarts, until the next ping |
+| Redis Streams queue | Already running Redis; supports ack and retry | Needs rebuild from PostgreSQL after data loss |
+| SSE, not WebSocket | Updates only go server to client | No client messages on the stream |
+| Single deployable | Simple to run on a free tier | Cannot scale parts separately |
+
 ## Roles
 
 Four JWT roles (M1): **customer, restaurant, rider, admin**.
